@@ -80,7 +80,7 @@ private struct SwordHUDRow: View {
                 HStack(spacing: 6) {
                     Text("Touch HUD")
                     InfoButton(title: "Touch HUD",
-                               text: "Sword HUD is the custom glassy layout (Poké Ball A button, Y = Whistle, + = Rotom Bike). Classic is the standard touch controls. A controller still hides touch controls.")
+                               text: "Sword HUD is the custom glassy layout (Poké Ball A button, Y = Y-Comm, + = Rotom Bike). Classic is the standard touch controls. A controller still hides touch controls.")
                 }
                 if fixedByEnv {
                     Text("Set by env.txt (DM_HUD)").font(.footnote).foregroundStyle(.secondary)

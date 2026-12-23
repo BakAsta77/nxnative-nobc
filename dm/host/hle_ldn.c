@@ -667,6 +667,23 @@ static void ldn_relay_handler(uint32_t src_n, uint16_t src_port, uint16_t dst_po
             LOG("ldn: relay station %s disconnected", ldn_ip_str(src_n, ip));
             ldn_ap_drop_client(ctx, ctx->relay_clients, ci);
         }
+        // Host left (MEMBER_LEFT synthesises this): station must not stay "connected" to a dead group
+        void *ev = NULL;
+        pthread_mutex_lock(&ctx->mu);
+        for (int i = 0; i < ctx->relay_scan_n; i++)
+            if (ctx->relay_scan[i].src_n == src_n) ctx->relay_scan[i].at_ms = 0;
+        if (ctx->relay_sta && ctx->relay_host_n == src_n &&
+            (ctx->state == LDN_STA || ctx->state == LDN_STA_CONNECTED)) {
+            ctx->state = LDN_STA;
+            ctx->disconnect_reason = 4;   // DisconnectedBySystem / host left
+            ctx->relay_host_n = 0;
+            memset(&ctx->info, 0, sizeof ctx->info);
+            ev = ctx->state_ev;
+            LOG("ldn: relay host %s left, station disconnected", ldn_ip_str(src_n, ip));
+        }
+        pthread_cond_broadcast(&ctx->cond);
+        pthread_mutex_unlock(&ctx->mu);
+        if (ev) hle_signal_system_event(ev);
         return;
     }
     if (dst_port == LDN_SCANRESP_PORT && ptype == LDN_PKT_SCANRESP && blen == sizeof(ldn_netinfo)) {
@@ -681,6 +698,11 @@ static void ldn_relay_handler(uint32_t src_n, uint16_t src_port, uint16_t dst_po
                 ctx->relay_scan[i].info.ldn.nodes[0].ipv4 == ni.ldn.nodes[0].ipv4) { slot = i; break; }
         }
         if (slot < 0 && ctx->relay_scan_n < 16) slot = ctx->relay_scan_n++;
+        if (slot < 0) {   // full: evict oldest entry instead of dropping fresh hosts forever
+            slot = 0;
+            for (int i = 1; i < ctx->relay_scan_n; i++)
+                if (ctx->relay_scan[i].at_ms < ctx->relay_scan[slot].at_ms) slot = i;
+        }
         if (slot >= 0) {
             ctx->relay_scan[slot].info = ni;
             ctx->relay_scan[slot].src_n = src_n;
@@ -698,6 +720,12 @@ static void ldn_relay_handler(uint32_t src_n, uint16_t src_port, uint16_t dst_po
         if (!ctx->relay_sta || (ctx->relay_host_n && ctx->relay_host_n != src_n) ||
             (ctx->state != LDN_STA && ctx->state != LDN_STA_CONNECTED)) {
             pthread_mutex_unlock(&ctx->mu);
+            return;
+        }
+        if (next.ldn.node_count_max > 8 || next.ldn.node_count > next.ldn.node_count_max ||
+            (next.ldn.nodes[0].ipv4 && next.ldn.nodes[0].ipv4 != ntohl(src_n))) {
+            pthread_mutex_unlock(&ctx->mu);
+            LOG("ldn: relay sync from %s rejected (host/count mismatch)", ldn_ip_str(src_n, ip));
             return;
         }
         int first = ctx->state == LDN_STA;
@@ -1329,6 +1357,10 @@ static Result ldn_scan_relay(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int
     (void)dm_relay_start();
     int total_ms = ctx->test_scan_ms > 0 ? ctx->test_scan_ms : 800;
     uint64_t start = ldn_now_ms(), next_probe = start;
+    pthread_mutex_lock(&ctx->mu);   // stale-cache guard: only replies to THIS scan count
+    for (int i = 0; i < ctx->relay_scan_n; i++)
+        if (start - ctx->relay_scan[i].at_ms > 5000) ctx->relay_scan[i].at_ms = 0;
+    pthread_mutex_unlock(&ctx->mu);
     int probes_sent = 0, send_err = 0;
     ldn_netinfo found[16];
     int nfound = 0;

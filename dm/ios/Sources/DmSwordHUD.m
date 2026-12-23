@@ -15,7 +15,7 @@
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        _labelY = @"Whistle";
+        _labelY = @"Y-Comm";
         _showDpad = YES;
         _touchButton = [NSMutableDictionary dictionary];
         _pressed = [NSMutableSet set];
@@ -194,12 +194,12 @@
     for (UITouch *t in touches) {
         CGPoint p = [t locationInView:self];
         BOOL handled = NO;
-        for (NSArray *item in [self layout]) {
-            // 15% hit-slop around each circle
-            CGRect r = CGRectInset([self rectForItem:item in:safe],
-                                   -[item[3] doubleValue] * safe.size.height * 0.075,
-                                   -[item[3] doubleValue] * safe.size.height * 0.075);
-            if (CGRectContainsPoint(r, p)) {
+        // Smallest circle first so big A never steals X/Y/B; circular hitbox (no square corners)
+        NSArray *sorted = [[self layout] sortedArrayUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b){ return [a[3] compare:b[3]]; }];
+        for (NSArray *item in sorted) {
+            CGRect r = [self rectForItem:item in:safe];
+            CGFloat rad = r.size.width * 0.575; // 15% hit-slop
+            if (hypot(p.x - CGRectGetMidX(r), p.y - CGRectGetMidY(r)) <= rad) {
                 DmSwordHUDButton b = [item[0] integerValue];
                 self.touchButton[@((uintptr_t)t)] = @(b);
                 [self setButton:b pressed:YES];
@@ -207,8 +207,7 @@
             }
         }
         if (handled) continue;
-        if (!self.stickTouch && CGRectContainsPoint(
-                CGRectInset([self joystickRectIn:safe], -20, -20), p)) {
+        if (!self.stickTouch && hypot(p.x - CGRectGetMidX([self joystickRectIn:safe]), p.y - CGRectGetMidY([self joystickRectIn:safe])) <= [self joystickRectIn:safe].size.width * 0.5 + 20) {
             self.stickTouch = t; [self updateStick:t];
         } else if (!self.cameraTouch && p.x > self.bounds.size.width * 0.45) {
             self.cameraTouch = t; self.cameraStart = p; // R-stick swipe
@@ -250,8 +249,9 @@
 - (void)endTouches:(NSSet<UITouch *> *)touches {
     for (UITouch *t in touches) {
         NSNumber *b = self.touchButton[@((uintptr_t)t)];
-        if (b) { [self setButton:b.integerValue pressed:NO];
-                 [self.touchButton removeObjectForKey:@((uintptr_t)t)]; }
+        if (b) { [self.touchButton removeObjectForKey:@((uintptr_t)t)];
+                 if (![self.touchButton.allValues containsObject:b])
+                     [self setButton:b.integerValue pressed:NO]; }
         if (t == self.stickTouch) {
             self.stickTouch = nil; self.knobOffset = CGPointZero;
             [self.delegate swordHUD:self leftStickX:0 y:0];

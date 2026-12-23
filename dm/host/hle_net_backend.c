@@ -553,7 +553,7 @@ static void lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
         int code = n ? b[0] : 0;
         fprintf(stderr, "lanywhere: server error %d %.*s\n", code, (int)(n > 1 ? n - 1 : 0), b + 1);
         if (code == 5) {   // RESUME seat gone: next reconnect is a fresh JOIN/CREATE (new vip possible)
-            pthread_mutex_lock(&g_lw_lock); g_lw_token = 0; pthread_mutex_unlock(&g_lw_lock);
+            pthread_mutex_lock(&g_lw_lock); g_lw_token = 0; g_lw_index = -1; pthread_mutex_unlock(&g_lw_lock);
         }
         break;
     }
@@ -721,8 +721,9 @@ static void *lw_supervisor_thread(void *unused) {
                         unsigned flen = lw_get16(buf + off);   // bytes after the length field
                         if (flen < 1 || flen > LW_TCP_MAX_FRAME) { alive = 0; break; }
                         if (have - off < 2 + flen) break;
-                        lw_on_tcp_frame(buf[off + 2], buf + off + 3, flen - 1);
-                        backoff_ms = 1000; resume_deadline = 0;   // server is talking: reset backoff
+                        uint8_t ftype = buf[off + 2];
+                        lw_on_tcp_frame(ftype, buf + off + 3, flen - 1);
+                        if (ftype == 0x81) { backoff_ms = 1000; resume_deadline = 0; }   // ROOM only: ERROR/PONG must not extend RESUME window
                         off += 2 + flen;
                     }
                     memmove(buf, buf + off, have - off); have -= off;
@@ -744,7 +745,7 @@ static void *lw_supervisor_thread(void *unused) {
             if (now < resume_deadline) wait_ms = 2000;
             else {
                 fprintf(stderr, "lanywhere: resume window expired, fresh JOIN/CREATE next\n");
-                pthread_mutex_lock(&g_lw_lock); g_lw_token = 0; pthread_mutex_unlock(&g_lw_lock);
+                pthread_mutex_lock(&g_lw_lock); g_lw_token = 0; g_lw_index = -1; pthread_mutex_unlock(&g_lw_lock);
                 resume_deadline = 0; wait_ms = 2000;
             }
         } else {

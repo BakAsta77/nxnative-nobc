@@ -28,7 +28,7 @@ typedef NS_ENUM(NSInteger, DmSwordHUDButton) {
 @interface DmSwordHUDView : UIView
 @property (nonatomic, weak, nullable) id<DmSwordHUDDelegate> delegate;
 // Labels are configurable: e.g. Y is "Whistle" in Sword (bike is +).
-@property (nonatomic, copy) NSString *labelY;      // default @"Whistle"
+@property (nonatomic, copy) NSString *labelY;      // default @"Y-Comm"
 @property (nonatomic) BOOL showMapParty;           // default NO (macros)
 @property (nonatomic) BOOL showDpad;               // default YES (menus)
 - (void)releaseAllInputs; // layout switch / background / controller connect
