@@ -43,9 +43,11 @@ static int rd(uint64_t a, void *out, size_t n) { vm_size_t got = 0; return a >= 
 static const struct { const char *build; uint32_t clamp, publish, floor0, floor1, minimum, display; } k_nier_dr[] = {
     {"3c10ec35c5ef4c3686b4053afb0e58e7", 0x9bf568, 0x9bf578, 0x9bf528, 0x9bf534, 0x128e068, 0x192be00},
     {"98397a10419894652f372d4dc1b6fc2c", 0x9c0928, 0x9c0938, 0x9c08e8, 0x9c08f4, 0x128f130, 0x192d600},
+    // Asian 1.0.2: verified in-build (clamp/publish/floors/minimum); display 0 = frame-interval row not verified for this build, resolution only.
+    {"992787e2b54259948b844059a8ab21ad", 0x9c08d8, 0x9c08e8, 0x9c0898, 0x9c08a4, 0x1291130, 0},
 };
 static void dynamic_resolution_tick(void) {
-    static int state = -1, dynamic, row;
+    static int state = -1, dynamic, fixed75, row;
     static uint8_t *base;
     if (state < 0) {
         state = 0;
@@ -53,36 +55,40 @@ static void dynamic_resolution_tick(void) {
             for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; row = k; }
         if (!base) return;
         const char *e=getenv("DM_DYNAMIC_RESOLUTION");
-        if (e && strcmp(e,"0") && strcmp(e,"1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution",e);
+        // Exclusive modes: 0 native/full, 1 dynamic 70-100%, 75 fixed 75% controller preset. Never combined.
+        if (e && strcmp(e,"0") && strcmp(e,"1") && strcmp(e,"75")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0, 1 or 75; keeping full resolution",e);
         dynamic=e && !strcmp(e,"1");
-        if (dynamic) {
+        fixed75=e && !strcmp(e,"75");
+        if (dynamic || fixed75) {
             uint32_t clamp = 0, publish = 0;
             uint64_t floors[2] = {0};
             if (!rd((uint64_t)(base + k_nier_dr[row].clamp), &clamp, 4) || !rd((uint64_t)(base + k_nier_dr[row].publish), &publish, 4) ||
                 !rd((uint64_t)(base + k_nier_dr[row].floor0), &floors[0], 8) || !rd((uint64_t)(base + k_nier_dr[row].floor1), &floors[1], 8) ||
                 clamp != 0x1e254c80u || publish != 0x54000489u ||
-                floors[0] != 0x72a7f00c5280000cull || floors[1] != 0x72a7f00c5280000cull) {
+                floors[0] != 0x72a0000c5280000cull || floors[1] != 0x72a0000c5280000cull) {
                 LOG("[RED] dynamic resolution needs a verified native scale/UV rewrite; keeping full resolution");
-                dynamic = 0;
+                dynamic = 0; fixed75 = 0;
             }
         }
         state=1;
-        LOG("main: NieR dynamic resolution %s (DM_DYNAMIC_RESOLUTION)",dynamic?"on; native controller, 70–100% scale":"off; full resolution");
+        LOG("main: NieR dynamic resolution %s (DM_DYNAMIC_RESOLUTION)",fixed75?"75; native controller, fixed 75% scale":dynamic?"on; native controller, 70-100% scale":"off; full resolution");
     }
     if (!state) return;
     uint32_t cur[2];
     uint64_t a = (uint64_t)(base + k_nier_dr[row].minimum);
     if (!rd(a, cur, sizeof cur)) return;
-    uint32_t minimum = dynamic ? 0x3f333333u : 0x3f800000u;
+    uint32_t minimum = fixed75 ? 0x3f400000u : dynamic ? 0x3f333333u : 0x3f800000u;   // 0.75 / 0.7 / 1.0 preset minimum
     if (cur[0] != minimum) {
         uint32_t *p = (uint32_t *)(uintptr_t)a;
         dm_guest_write_prepare(p, 4);
         __atomic_store_n(p, minimum, __ATOMIC_RELAXED);
     }
-    if (!dynamic && cur[1] != 0x3f800000u) {
+    // Fixed-75 and native pin current scale to the preset; dynamic leaves current to the controller.
+    uint32_t pin = fixed75 ? 0x3f400000u : 0x3f800000u;
+    if (!dynamic && cur[1] != pin) {
         uint32_t *p = (uint32_t *)(uintptr_t)(a + 4);
         dm_guest_write_prepare(p, 4);
-        __atomic_store_n(p, 0x3f800000u, __ATOMIC_RELAXED);
+        __atomic_store_n(p, pin, __ATOMIC_RELAXED);
     }
 }
 
@@ -436,7 +442,7 @@ static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
         if (g_mod[i].native_fps_blocked) { LOG("[RED] main: native frame target disabled: a required timing correction did not match"); continue; }
-        for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; nier = 1; display = k_nier_dr[k].display; }
+        for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build) && k_nier_dr[k].display) { base = g_mod[i].base; nier = 1; display = k_nier_dr[k].display; }
         const module_t *m = &g_mod[i];
         if (m->fps_startup_interval) startup_interval = m->base[m->fps_startup_interval];
         if (m->lanoire_render_skip) {

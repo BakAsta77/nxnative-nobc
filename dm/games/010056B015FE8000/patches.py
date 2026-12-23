@@ -9,8 +9,8 @@ CUTS = {
   '3c10ec35c5ef4c3686b4053afb0e58e7': [
     (0x591198, '20008052', '00008052', '60 FPS present interval mode: 1 -> 0'),
     (0x9bad68, '41008052', '21008052', '60 FPS NVN present interval: 2 -> 1'),
-    (0x9bf528, 'ac9999528cd9a772', '0c0080520cf0a772', 'handheld lower bound follows preset minimum'),
-    (0x9bf534, 'cc648a52aceaa772', '0c0080520cf0a772', 'docked lower bound follows preset minimum'),
+    (0x9bf528, 'ac9999528cd9a772', '0c0080520ca00072', 'handheld lower bound follows preset minimum'),
+    (0x9bf534, 'cc648a52aceaa772', '0c0080520ca00072', 'docked lower bound follows preset minimum'),
     (0x9bf434, '8c46a8528301271e', '8c36a8528301271e', 'dynamic resolution: bad frame cost 45 -> 22.5 ms at 60 fps'),
     (0x9bf484, 'ac4781520c40a872', 'ac4781520c30a872', 'dynamic resolution: optimal frame cost 32.01 -> 16.005 ms at 60 fps (first load)'),
     (0x9bf4d4, 'ac4781520c40a87283cc201e8001271e', 'ac4781520c30a87283cc201e8001271e', 'dynamic resolution: optimal frame cost 32.01 -> 16.005 ms at 60 fps (second load)'),

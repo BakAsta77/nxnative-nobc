@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
     uint32_t shift = asia ? 0x13c0 : 0;
     *(uint32_t *)(base + 0x9bf568 + shift) = old ? 0x1e2e1000 : 0x1e254c80;
     *(uint32_t *)(base + 0x9bf578 + shift) = old ? 0xd503201f : 0x54000489;
-    uint64_t floor_code = 0x72a7f00c5280000cull;
+    uint64_t floor_code = 0x72a0000c5280000cull;
     memcpy(base + 0x9bf528 + shift, &floor_code, sizeof floor_code);
     memcpy(base + 0x9bf534 + shift, &floor_code, sizeof floor_code);
     uint32_t display = asia ? 0x192d600 : 0x192be00;
@@ -29,9 +29,9 @@ int main(int argc, char **argv) {
     uint32_t *scale = (uint32_t *)(base + (asia ? 0x128f130 : 0x128e068)); scale[0] = 0x3f800000; scale[1] = 0x3f666666;
     *(uint32_t *)(base + 0x194f698) = 7;
     dm_fps_lock_tick();
-    int dynamic = !strcmp(argv[1], "1") && !old && !wrong, target = atoi(argv[2]);
-    CHECK(scale[0] == (dynamic ? 0x3f333333u : 0x3f800000u));
-    CHECK(scale[1] == (dynamic || wrong ? 0x3f666666u : 0x3f800000u));
+    int dynamic = !strcmp(argv[1], "1") && !old && !wrong, fixed75 = !strcmp(argv[1], "75") && !old && !wrong, target = atoi(argv[2]);
+    CHECK(scale[0] == (fixed75 ? 0x3f400000u : dynamic ? 0x3f333333u : 0x3f800000u));
+    CHECK(scale[1] == (fixed75 ? 0x3f400000u : dynamic || wrong ? 0x3f666666u : 0x3f800000u));
     CHECK(*(uint32_t *)(base + 0x194f698) == 7); // native counter remains game-owned
     CHECK(*(uint32_t *)(device + 0x9c160) == (!wrong && target ? 60 / target : 1));
     CHECK(*(uint32_t *)(base + display + 0x504) == (!wrong && target == 30 ? 1 : 0));

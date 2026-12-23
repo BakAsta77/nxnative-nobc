@@ -13,13 +13,21 @@ CUTS = {
     (0x9c08b8, '00d0271e', '00d0251e', 'dynamic resolution: good frame cost 30 -> 15 ms at 60 fps'),
     (0x591198, '20008052', '00008052', 'NieR 1.0.3 frame interval default: 30 -> 60 fps (the mode the setter main+0x9c0590 stores at display +0x504)'),
     (0x9bc128, '41008052', '21008052', 'NieR 1.0.3 NVN present interval default: 30 -> 60 fps (stored at the device\'s +0x9c160)'),
-    (0x9c08e8, 'ac9999528cd9a772', '0c0080520cf0a772', 'dynamic resolution lower bound follows the selected preset'),
-    (0x9c08f4, 'cc648a52aceaa772', '0c0080520cf0a772', 'dynamic resolution lower bound follows the selected preset'),
+    (0x9c08e8, 'ac9999528cd9a772', '0c0080520ca00072', 'dynamic resolution lower bound follows the selected preset'),
+    (0x9c08f4, 'cc648a52aceaa772', '0c0080520ca00072', 'dynamic resolution lower bound follows the selected preset'),
+  ],
+  # 1.0.2 (v65536) main 992787e2: same controller, verified in this build (clamp fcsel s0,s4,s5,mi at 0x9c08d8, publish b.ls at 0x9c08e8,
+  # g_minScale/g_currentScale pair at 0x1291130). Only the two 8-byte floor constants are rewritten (mov/movk w12; third instruction
+  # fmov s3/s4,w12 untouched): floor 0.4/0.833 -> 0, so the selected preset minimum (1.0 native, 0.7 dynamic, 0.75 fixed) is the sole
+  # lower bound. Cap fmov s3,#1.0 at 0x9c08cc is NOT changed: s3 is reused by the quantized-scale/UV publish path (0x9c0920).
+  '992787e2b54259948b844059a8ab21ad': [
+    (0x9c0898, 'ac9999528cd9a772', '0c0080520ca00072', 'dynamic resolution lower bound follows the selected preset'),
+    (0x9c08a4, 'cc648a52aceaa772', '0c0080520ca00072', 'dynamic resolution lower bound follows the selected preset'),
   ],
 }
 
 # The dynamic-resolution control (DM_DYNAMIC_RESOLUTION, hle_fpslock.c k_nier_dr): the native scale/UV path and both preset bounds verified for this build.
-CAPABILITIES = {'98397a10419894652f372d4dc1b6fc2c': ('DYNAMIC_RESOLUTION',)}
+CAPABILITIES = {'98397a10419894652f372d4dc1b6fc2c': ('DYNAMIC_RESOLUTION',), '992787e2b54259948b844059a8ab21ad': ('DYNAMIC_RESOLUTION',)}
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
