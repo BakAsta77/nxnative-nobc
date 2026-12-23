@@ -98,11 +98,13 @@ private struct SwordHUDRow: View {
     }
 }
 
-/// LANywhere room code: enter the host's 6-letter code to join, or leave
-/// empty to create a room (code appears in log). Persists as
-/// launcher.DM_ROOM / launcher.DM_LANYWHERE; env.txt DM_ROOM/DM_NETWORK win.
+/// LANywhere Online Room: explicit Host (create; code appears in log after
+/// Play) vs Join (enter host's 6-letter code). Persists as
+/// launcher.DM_ROOM / launcher.DM_LANYWHERE / launcher.DM_ROOM_MODE;
+/// env.txt DM_ROOM/DM_NETWORK win.
 private struct RoomCodeRow: View {
     @Binding var enabled: Bool
+    @Binding var mode: String   // "host" | "join"
     @Binding var code: String
     let fixedByEnv: Bool
     static var savedEnabled: Bool { UserDefaults.standard.bool(forKey: "launcher.DM_LANYWHERE") }
@@ -110,15 +112,21 @@ private struct RoomCodeRow: View {
         if let env = getenv("DM_ROOM") { return String(cString: env).uppercased() }
         return UserDefaults.standard.string(forKey: "launcher.DM_ROOM") ?? ""
     }
-    static func apply(enabled: Bool, code: String, fixedByEnv: Bool) {
+    static var savedMode: String {
+        if getenv("DM_ROOM") != nil { return "join" }
+        if let m = UserDefaults.standard.string(forKey: "launcher.DM_ROOM_MODE"), m == "host" || m == "join" { return m }
+        return savedCode.count == 6 ? "join" : "host"   // migrate pre-toggle saves
+    }
+    static func apply(enabled: Bool, mode: String, code: String, fixedByEnv: Bool) {
         guard !fixedByEnv else { return }
         UserDefaults.standard.set(enabled, forKey: "launcher.DM_LANYWHERE")
+        UserDefaults.standard.set(mode == "join" ? "join" : "host", forKey: "launcher.DM_ROOM_MODE")
         let clean = code.uppercased().filter { $0.isLetter || $0.isNumber }
         UserDefaults.standard.set(clean, forKey: "launcher.DM_ROOM")
         guard enabled else { return }
         setenv("DM_NETWORK", "lanywhere", 1)
-        if clean.count == 6 { setenv("DM_ROOM", clean, 1) } else { unsetenv("DM_ROOM") }
-        fputs("launcher: DM_NETWORK=lanywhere DM_ROOM=\(clean.count == 6 ? clean : "(create)")\n", stderr)
+        if mode == "join" && clean.count == 6 { setenv("DM_ROOM", clean, 1) } else { unsetenv("DM_ROOM") }
+        fputs("launcher: DM_NETWORK=lanywhere mode=\(mode) DM_ROOM=\(mode == "join" && clean.count == 6 ? clean : "(host/create; code in log)")\n", stderr)
     }
     var body: some View {
         HStack(spacing: 12) {
@@ -126,12 +134,18 @@ private struct RoomCodeRow: View {
                 HStack(spacing: 6) {
                     Text("Online Room")
                     InfoButton(title: "Online Room",
-                               text: "Play over the internet: host leaves the code empty and shares the code from the log; friend enters that 6-letter code here. Both press Play, then Y-Comm Link Trade with the same trade code.")
+                               text: "Play over the internet: Host creates a room and shares the code shown in the log after Play; Join enters that 6-letter code here. Both press Play, then Y-Comm Link Trade with the same trade code.")
                 }
-                Text(fixedByEnv ? "Set by env.txt (DM_ROOM)" : "Empty code = create room (host)")
+                Text(fixedByEnv ? "Set by env.txt (DM_ROOM)" : (mode == "host" ? "Host: code appears in log after Play" : "Join: enter host's 6-letter code"))
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
+            Picker("Room mode", selection: $mode) {
+                Text("Host").tag("host")
+                Text("Join").tag("join")
+            }
+            .pickerStyle(.segmented).fixedSize().disabled(fixedByEnv || !enabled)
+            if mode == "join" {
             TextField("CODE", text: $code)
                 .textInputAutocapitalization(.characters).autocorrectionDisabled()
                 .multilineTextAlignment(.center).frame(width: 92)
@@ -140,6 +154,7 @@ private struct RoomCodeRow: View {
                     let clean = String(v.uppercased().filter { $0.isLetter || $0.isNumber }.prefix(6))
                     if clean != v { code = clean }
                 }
+            }
             Toggle("", isOn: $enabled).labelsHidden().disabled(fixedByEnv)
         }
     }
@@ -160,6 +175,7 @@ private struct LauncherView: View {
     @State private var showingMods = false
     @State private var hudChoice = SwordHUDRow.saved
     @State private var roomEnabled = RoomCodeRow.savedEnabled
+    @State private var roomMode = RoomCodeRow.savedMode
     @State private var roomCode = RoomCodeRow.savedCode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -296,7 +312,7 @@ private struct LauncherView: View {
                     if SwordHUDRow.isSword {
                         SwordHUDRow(choice: $hudChoice, fixedByEnv: m.fixed.contains("DM_HUD"))
                     }
-                    RoomCodeRow(enabled: $roomEnabled, code: $roomCode,
+                    RoomCodeRow(enabled: $roomEnabled, mode: $roomMode, code: $roomCode,
                                 fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
                 }
                 if PrewarmManifestUpdate.available || PrewarmUpload.available {
@@ -401,7 +417,7 @@ private struct LauncherView: View {
     private func go(_ choice: String?) {
         asking = nil
         SwordHUDRow.apply(choice: hudChoice, fixedByEnv: m.fixed.contains("DM_HUD"))
-        RoomCodeRow.apply(enabled: roomEnabled, code: roomCode, fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
+        RoomCodeRow.apply(enabled: roomEnabled, mode: roomMode, code: roomCode, fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
         AccountUsers.applyToEnv()
         if let choice { setenv("DM_SAVE_SYNC_CHOICE", choice, 1); fputs("launcher: DM_SAVE_SYNC_CHOICE=\(choice)\n", stderr) }
         play()
