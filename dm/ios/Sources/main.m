@@ -124,6 +124,75 @@ static void romfs_identity_report(NSString *doc) {
     fprintf(stderr, "[RED] boot: %s\n", g_boot_message);
 }
 
+// Insert user mods after explicitly configured overlays and before bundled mods.
+// The host stores the colon-separated overlay list in a 4096-byte buffer.
+static void add_document_mods(NSString *doc, NSMutableArray<NSString *> *overlay, NSUInteger at) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *mods = [doc stringByAppendingPathComponent:@"Mods"];
+    NSError *error = nil;
+    if (![fm createDirectoryAtPath:mods withIntermediateDirectories:YES attributes:nil error:&error]) {
+        fprintf(stderr, "boot: cannot create Documents/Mods: %s\n", error.localizedDescription.UTF8String);
+        return;
+    }
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:mods error:&error];
+    if (!names) {
+        fprintf(stderr, "boot: cannot read Documents/Mods: %s\n", error.localizedDescription.UTF8String);
+        return;
+    }
+    names = [names sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [a compare:b options:NSLiteralSearch];
+    }];
+    NSString *statePath = [mods stringByAppendingPathComponent:@".manager.json"];
+    NSData *stateData = [NSData dataWithContentsOfFile:statePath];
+    id decoded = stateData ? [NSJSONSerialization JSONObjectWithData:stateData options:0 error:nil] : nil;
+    NSDictionary *state = [decoded isKindOfClass:NSDictionary.class] ? decoded : nil;
+    NSArray *order = [state[@"order"] isKindOfClass:NSArray.class] ? state[@"order"] : nil;
+    NSArray *enabled = [state[@"enabled"] isKindOfClass:NSArray.class] ? state[@"enabled"] : nil;
+    if (stateData && (!order || !enabled)) {
+        fprintf(stderr, "boot: invalid mod selection; Documents mods disabled\n");
+        return;
+    }
+    NSMutableOrderedSet<NSString *> *ordered = [NSMutableOrderedSet orderedSet];
+    for (id name in order) if ([name isKindOfClass:NSString.class] && [names containsObject:name]) [ordered addObject:name];
+    [ordered addObjectsFromArray:names]; // newly copied folders remain enabled by default
+    for (NSString *name in ordered) {
+        if (order && [order containsObject:name] && ![enabled containsObject:name]) continue;
+        if ([name hasPrefix:@"."]) continue;
+        NSString *mod = [mods stringByAppendingPathComponent:name];
+        NSString *root = [mod stringByAppendingPathComponent:@"romfs"];
+        NSDictionary *modAttrs = [fm attributesOfItemAtPath:mod error:nil];
+        NSDictionary *rootAttrs = [fm attributesOfItemAtPath:root error:nil];
+        if (![modAttrs[NSFileType] isEqual:NSFileTypeDirectory] ||
+            ![rootAttrs[NSFileType] isEqual:NSFileTypeDirectory] || [root containsString:@":"]) {
+            fprintf(stderr, "boot: skipping mod %s (expected a romfs directory and a colon-free path)\n", name.UTF8String);
+            continue;
+        }
+        [overlay insertObject:root atIndex:at];
+        NSString *spec = [overlay componentsJoinedByString:@":"];
+        const char *path = spec.fileSystemRepresentation;
+        if (!path || strlen(path) >= 4096) {
+            [overlay removeObjectAtIndex:at];
+            fprintf(stderr, "boot: skipping mod %s (overlay list too long)\n", name.UTF8String);
+            continue;
+        }
+        fprintf(stderr, "boot: Documents mod folder %s\n", name.UTF8String);
+        at++;
+    }
+}
+
+// Keep the pre-existing variant, explicit and bundled roots when the launcher changes the selection.
+static NSArray<NSString *> *g_mods_before, *g_mods_after;
+static NSString *g_mods_documents;
+static void refresh_document_mods(void) {
+    if (!g_mods_documents) return;
+    NSMutableArray<NSString *> *overlay = [g_mods_before mutableCopy];
+    [overlay addObjectsFromArray:g_mods_after];
+    add_document_mods(g_mods_documents, overlay, g_mods_before.count);
+    if (overlay.count) setenv("DM_ROMFS_OVERLAY", [overlay componentsJoinedByString:@":"].fileSystemRepresentation, 1);
+    else unsetenv("DM_ROMFS_OVERLAY");
+    setenv("DM_DOCUMENT_MODS", [g_mods_documents stringByAppendingPathComponent:@"Mods"].fileSystemRepresentation, 1);
+}
+
 static bool boot_switches(NSString *doc, NSString *res) {
     NSFileManager *fm = NSFileManager.defaultManager;
     // A code variant's settings and RomFS overlay travel with its embedded executable. Load them together before the launcher or the host starts.
@@ -180,13 +249,17 @@ static bool boot_switches(NSString *doc, NSString *res) {
     if (variantText) { [overlay addObject:variantRom]; fprintf(stderr, "boot: embedded code variant's RomFS overlay is active\n"); }
     const char *extra = getenv("DM_ROMFS_OVERLAY");
     if (extra && *extra) [overlay addObject:@(extra)];
+    NSUInteger documentModsAt = overlay.count;
     NSString *mods = [res stringByAppendingPathComponent:@"mods"];
     for (NSString *name in [[fm contentsOfDirectoryAtPath:mods error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
         BOOL directory = NO; NSString *mod = [mods stringByAppendingPathComponent:name];
         if ([name hasPrefix:@"."] || ![fm fileExistsAtPath:mod isDirectory:&directory] || !directory) continue;
         [overlay addObject:mod]; fprintf(stderr, "boot: packed mod folder %s\n", name.UTF8String);
     }
-    if (overlay.count) setenv("DM_ROMFS_OVERLAY", [overlay componentsJoinedByString:@":"].fileSystemRepresentation, 1);
+    g_mods_documents = doc;
+    g_mods_before = [overlay subarrayWithRange:NSMakeRange(0, documentModsAt)];
+    g_mods_after = [overlay subarrayWithRange:NSMakeRange(documentModsAt, overlay.count - documentModsAt)];
+    refresh_document_mods();
     setenv("DM_ENV_FILE_KEYS", [from_file componentsJoinedByString:@" "].UTF8String, 1);   // the launcher keeps what an env file set (LauncherSettings.swift)
     setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
     return true;
@@ -222,6 +295,15 @@ static int boot_env(void) {
             g_hud_enabled_from_saved_choice = getenv("MTL_HUD_ENABLED") != NULL;
         }
     }
+    // Sword custom touch HUD: the launcher's Touch HUD row persists launcher.DM_HUD and sets
+    // DM_HUD at Play; with no launcher (DM_LAUNCHER=0) apply the saved choice here instead.
+    // DM_HUD from env.txt / launch environment wins; DM_SAVED_CHOICES=0 ignores the saved pick.
+    if (!getenv("DM_HUD") && (!ignore_saved || strcmp(ignore_saved, "0"))) {
+        id saved_hud = [NSUserDefaults.standardUserDefaults objectForKey:@"launcher.DM_HUD"];
+        if ([saved_hud isKindOfClass:NSString.class] && [saved_hud isEqualToString:@"sword"])
+            setenv("DM_HUD", "sword", 0);
+    }
+    if (getenv("DM_HUD")) fprintf(stderr, "boot: DM_HUD=%s\n", getenv("DM_HUD"));
     // Game language (nn::oe::GetDesiredLanguage, hle_oe.c): the one the IPA was packed with (the NSP script's LANGUAGE / --language → DMLanguage in Info.plist), unless an env file sets DM_LANG
     // (or the launcher, which replaces this default before the game starts)
     NSString *lang = [NSBundle.mainBundle objectForInfoDictionaryKey:@"DMLanguage"];
@@ -329,6 +411,7 @@ static void *boot_thread(void *p) {
 }
 void front_ios_boot(void) {   // Called by front_ios.m once the window and Metal view exist
     static int once; if (once++ || !g_boot_ok) return;
+    refresh_document_mods();   // the launcher may have changed the selection since app launch
     void front_ios_audio_session(void); front_ios_audio_session();   // set a short I/O buffer before the game opens audio output (front_ios.m)
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);   // the Switch main thread stack is set by npdm; the host gives plenty
     pthread_t t; pthread_create(&t, &a, boot_thread, NULL); pthread_detach(t);

@@ -1,5 +1,9 @@
 # iOS project (xcodegen); build_ipa.sh generates Gen/ and the game resource paths first. Xcode stages resources before signing; the unsigned IPA command skips that copy and packs directly from the external drive.
 name: DmIOS
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.21
 options:
   bundleIdPrefix: ${DM_BUNDLE_ID}
   deploymentTarget:
@@ -24,6 +28,7 @@ targets:
         compilerFlags: "-Dmain=dm_main"
     dependencies:
       - sdk: Photos.framework
+      - package: ZIPFoundation
     postBuildScripts:
       - name: Copy game resources
         script: /bin/bash "${SRCROOT}/tools/stage_resources.sh"
@@ -31,6 +36,7 @@ targets:
     info:
       path: Gen/Info.plist
       properties:
+        DMGameTitleID: ${GAME}
         CFBundleDisplayName: ${DM_DISPLAY_NAME}   # the game name in the base NSP (set by build_ipa.sh)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleShortVersionString: $(MARKETING_VERSION)

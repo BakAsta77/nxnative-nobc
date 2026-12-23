@@ -101,7 +101,11 @@ static int64_t g_in_due[LAN_IN_MAX];
 
 static int lan_wanted(void) {
     const char *v = getenv("DM_NETWORK");
-    return v && !strcmp(v, "lan");
+    return v && (!strcmp(v, "lan") || !strcmp(v, "internet"));   // relay deliberately excluded: no Bonjour/manual peers
+}
+static int internet_wanted(void) {
+    const char *v = getenv("DM_NETWORK");
+    return v && !strcmp(v, "internet");
 }
 static int on_queue(void) { return dispatch_get_specific(g_queue_key) != NULL; }
 static int64_t now_ms(void) {
@@ -222,7 +226,12 @@ static void parse_explicit(void) {
         char *save = NULL;
         for (char *tok = strtok_r(buf, ",; \t", &save); tok && g_nexplicit < DM_LAN_PEER_CAP; tok = strtok_r(NULL, ",; \t", &save)) {
             struct in_addr a;
-            if (inet_pton(AF_INET, tok, &a) != 1 || !route_for(a.s_addr)) {
+            // Internet mode: a typed peer may be routable (mesh-VPN address); only nonsense is refused here,
+            // reachability is the route's business and admission rechecks it per packet in hle_net_backend.c.
+            unsigned octet = 0;
+            int routable = inet_pton(AF_INET, tok, &a) == 1 && (octet = ntohl(a.s_addr) >> 24) &&
+                octet != 127 && octet < 224 && a.s_addr != INADDR_BROADCAST;
+            if (!routable || (!internet_wanted() && !route_for(a.s_addr))) {
                 if (!g_logged_peer) fprintf(stderr, "lan: %s is not an address on this Wi-Fi or Ethernet\n", tok);
                 g_logged_peer = 1;
                 continue;
@@ -1107,7 +1116,7 @@ static void session_stop(void) {
 static void session_begin(int advertise) {
     if (!lan_wanted()) return;
     if (g_running) {
-        if (advertise && !g_advertise) {   // the iOS launcher's session, which the game takes over
+        if (advertise && !g_advertise && !internet_wanted()) {   // the iOS launcher's session, which the game takes over
             g_advertise = 1;
             fprintf(stderr, "lan: discovery http\n");
             if (g_wifi) {
@@ -1121,7 +1130,7 @@ static void session_begin(int advertise) {
     nw_path_monitor_t mon = nw_path_monitor_create();
     if (!mon) return;
     g_running = 1;
-    g_advertise = advertise;
+    g_advertise = advertise && !internet_wanted();   // internet mode: typed peers only, no Bonjour
     g_http_refused = g_access_wait = g_probe_denied = 0;
     g_grant_epoch = g_http_epoch = 0;
     g_logged_peer = g_logged_noauth = g_logged_http_wait = g_logged_wait = g_logged_title = g_logged_full = g_logged_fail = 0;
