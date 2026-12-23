@@ -47,6 +47,8 @@ static uint64_t g_touch_btn, g_shake_btn, g_kbd_btn;
 static int g_kbd_w, g_kbd_a, g_kbd_s, g_kbd_d;
 static int g_kbd_rl, g_kbd_ru, g_kbd_rr, g_kbd_rd;   // arrow keys pressed with Shift held: right stick (released as right stick regardless of Shift state)
 static int32_t g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry;
+static uint64_t g_hud_btn;   // Sword custom HUD (DmSwordHUDGlue.m via dm_touch_hud_set): OR'd in publish()
+static int32_t g_hud_lx, g_hud_ly, g_hud_rx, g_hud_ry;
 static double g_sticks_since;   // under g_mu; CoreMotion and CACurrentMediaTime share a clock
 static uint64_t g_recenter_pad[DM_PLAYERS];
 static void recenter_buttons_locked(void) {
@@ -60,9 +62,9 @@ static void publish(void) {   // touch gamepad, physical keyboard and shake; the
     recenter_buttons_locked();
     int32_t klx = (g_kbd_d - g_kbd_a) * DM_STICK_MAX, kly = (g_kbd_w - g_kbd_s) * DM_STICK_MAX;
     int32_t krx = (g_kbd_rr - g_kbd_rl) * DM_STICK_MAX, kry = (g_kbd_ru - g_kbd_rd) * DM_STICK_MAX;
-    dm_input_set(g_touch_btn | g_shake_btn | g_kbd_btn,
-                 axis_pick(g_touch_lx, klx), axis_pick(g_touch_ly, kly),
-                 axis_pick(g_touch_rx, krx), axis_pick(g_touch_ry, kry));
+    dm_input_set(g_touch_btn | g_shake_btn | g_kbd_btn | g_hud_btn,
+                 axis_pick(axis_pick(g_touch_lx, klx), g_hud_lx), axis_pick(axis_pick(g_touch_ly, kly), g_hud_ly),
+                 axis_pick(axis_pick(g_touch_rx, krx), g_hud_rx), axis_pick(axis_pick(g_touch_ry, kry), g_hud_ry));
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -245,6 +247,8 @@ int dm_opmode(void);   // hle_oe.c: 0 = handheld
 - (void)arrange:(DmLayout)layout;
 - (BOOL)menuTakes:(CGPoint)p;
 - (void)menuOpen:(BOOL)open;
+- (void)setHudMode:(BOOL)on;
+- (void)postControlsHidden:(BOOL)release;
 - (BOOL)menuRevealedBy:(UIEvent *)e;
 @end
 // The menu button: a UIButton whose menu is the in-game menu (UIKit draws it and takes the touches while it is open). Its hit circle is larger than the drawn one, and a key nearer
@@ -285,6 +289,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     BOOL _stickShown;                              // the left stick was held at the last refresh
     BOOL _tap;                                     // Tap mode (no controls, every touch to the game)
     CALayer *_controls;                            // holds every control layer: hidden while a physical controller is connected or after a mapped keyboard key press until a direct screen touch (the view itself stays, for game touches)
+    BOOL _hudMode;   // Sword custom HUD attached above this view: classic controls stay hidden, gear stays centred under the HUD gear
     BOOL _padOff;                                  // virtual controls are hidden (physical controller connected, or hidden by keyboard use): touches go to the game unless a direct touch restores keyboard-hidden controls
     BOOL _padConnected;                            // a physical controller is connected (GameController or Switch 2 Bluetooth)
     BOOL _kbHidden;                                // a mapped physical keyboard key hid the virtual controls until the next direct screen touch or keyboard disconnect
@@ -443,7 +448,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 - (BOOL)dpadOn { return !_hidden[P_DPAD]; }
 - (BOOL)rightStickOn { return !_hidden[P_RSTICK]; }
 - (BOOL)stickClicksOn { return !_hidden[P_L3R3]; }
-- (BOOL)customOffered { return !_padOff && !_tap; }
+- (BOOL)customOffered { return !_padOff && !_tap && !_hudMode; }   // Sword HUD replaces the classic controls
 - (BOOL)swapFace { return _swapFace; }
 - (int)padScale { return _padScale; }
 - (int)padOpacity { return _padOpacity; }
@@ -561,12 +566,13 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     BOOL want = on && dm_opmode() == 0;
     [self reset];
     _tap = want;
+    [self postControlsHidden:YES];
     [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];
     [self applyLayout]; [self setNeedsLayout];
 }
 - (void)opmodeChanged {   // docked: Tap goes (the game reads no touch screen then), unsaved, so handheld mode at the next start brings it back
     if (!_tap || dm_opmode() == 0) return;
-    [self reset]; _tap = NO; [self applyLayout]; [self setNeedsLayout];
+    [self reset]; _tap = NO; [self postControlsHidden:YES]; [self applyLayout]; [self setNeedsLayout];
 }
 - (void)willMoveToSuperview:(UIView *)newSuperview {
     [super willMoveToSuperview:newSuperview];
@@ -785,6 +791,7 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     return YES;
 }
 - (CGPoint)menuCenter {
+    if (_hudMode) return self.defaultMenuCenter;   // under the Sword HUD's gear circle (its touch falls through to this button)
     CGRect area = self.menuTravelArea;
     if (_menuMoved && !CGRectIsEmpty(area)) {
         CGPoint p = CGPointMake(area.origin.x + _menuPosition.x * area.size.width,
@@ -1106,7 +1113,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 // The game keeps running and gets no touch input meanwhile. A touch picks the group under it and drags it, a pinch resizes the selected group (as its Size slider
 // does), Opacity fades every control; the panel switches between a floating and a fixed left stick.
 // Changes are saved as they are made: Cancel puts back what was saved when the editor opened, Reset the built-in places
-- (BOOL)editOffered { return !_tap && !_padOff; }
+- (BOOL)editOffered { return !_tap && !_padOff && !_hudMode; }
 - (int)groupAt:(CGPoint)p {
     int best = -1; CGFloat bd = CGFLOAT_MAX;
     for (int g = 0; g < G_N; g++) {
@@ -1233,13 +1240,25 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     _sel = -1; [self groupSave]; [self editSync];
 }
 
+- (void)postControlsHidden:(BOOL)release {   // the Sword HUD hides/releases with the classic controls (DmSwordHUDGlue.m)
+    if (!_hudMode) return;
+    [NSNotificationCenter.defaultCenter postNotificationName:@DM_TOUCH_CONTROLS_HIDDEN_NOTIFICATION object:self
+        userInfo:@{@"hidden": @(_padOff || _tap), @"release": @(release)}];
+}
+- (void)setHudMode:(BOOL)on {
+    _hudMode = on;
+    if (on) { _menu.hidden = NO; if (_menuMode == DmMenuModeOff) _menuMode = DmMenuModeDim; [self showMenu]; }
+    _controls.hidden = _padOff || on;
+    [self setNeedsLayout];
+}
 - (void)updateControlsVisibility {
     BOOL hidden = _padConnected || _kbHidden;
     if (_padOff == hidden) return;
     if (hidden) [self editEnd];
     _padOff = hidden;
-    _controls.hidden = hidden;
+    _controls.hidden = hidden || _hudMode;
     if (hidden && !_tap) [self reset];
+    [self postControlsHidden:hidden];
     [self setNeedsLayout];   // recheck the movable gear against visible/hidden controls
 }
 - (BOOL)keyboardAllowed {
@@ -1710,6 +1729,14 @@ UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWi
 void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
+void dm_touch_hud_set(unsigned long long buttons, int lx, int ly, int rx, int ry) {
+    pthread_mutex_lock(&g_mu);
+    g_hud_btn = buttons; g_hud_lx = lx; g_hud_ly = ly; g_hud_rx = rx; g_hud_ry = ry;
+    pthread_mutex_unlock(&g_mu);
+    publish();
+}
+void dm_touch_hud_clear(void) { dm_touch_hud_set(0, 0, 0, 0, 0); }
+void dm_gamepad_hud_mode(bool on) { [g_view setHudMode:on]; }
 bool dm_touch_edit_offered(void) { return g_view && [g_view editOffered]; }
 void dm_touch_edit_begin(void) { [g_view editBegin]; }
 bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }
@@ -1736,10 +1763,12 @@ void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 t
 void dm_gamepad_inactive(void) {   // On resign active: pause Switch 2 input until become active, and release everything held
     dispatch_async(dispatch_get_main_queue(), ^{ g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); });
     dm_phone_motion_set(NULL);
-    pthread_mutex_lock(&g_mu); kbd_clear_locked(); memset(g_recenter_pad, 0, sizeof g_recenter_pad); g_sticks_since = 0; g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
+    pthread_mutex_lock(&g_mu); kbd_clear_locked(); memset(g_recenter_pad, 0, sizeof g_recenter_pad); g_sticks_since = 0; g_shake_btn = 0; g_hud_btn = 0; g_hud_lx = g_hud_ly = g_hud_rx = g_hud_ry = 0; pthread_mutex_unlock(&g_mu); publish();
+    [g_view postControlsHidden:YES];   // Sword HUD: release held inputs too (no-op without it)
 }
 void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert such as front_user_select, which does not resign active)
     dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
     dm_phone_motion_set(NULL);
-    pthread_mutex_lock(&g_mu); kbd_clear_locked(); memset(g_recenter_pad, 0, sizeof g_recenter_pad); g_sticks_since = 0; g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
+    pthread_mutex_lock(&g_mu); kbd_clear_locked(); memset(g_recenter_pad, 0, sizeof g_recenter_pad); g_sticks_since = 0; g_shake_btn = 0; g_hud_btn = 0; g_hud_lx = g_hud_ly = g_hud_rx = g_hud_ry = 0; pthread_mutex_unlock(&g_mu); publish();
+    [g_view postControlsHidden:YES];   // Sword HUD: release held inputs too (no-op without it)
 }

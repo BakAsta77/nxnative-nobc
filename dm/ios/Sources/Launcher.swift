@@ -51,6 +51,53 @@ private struct IOSCloudSavesRow: View {
     }
 }
 
+/// Sword custom touch HUD (DmSwordHUD): a dedicated row, not launcher.json, so it
+/// only appears for Sword and needs no settings.tsv change. The choice persists as
+/// launcher.DM_HUD (like launcher.DM_METAL_HUD) and Play sets DM_HUD for
+/// front_ios.m (dm_sword_hud_enabled). DM_HUD in env.txt wins: it lands in
+/// m.fixed (DM_ENV_FILE_KEYS) and the picker is shown disabled.
+private struct SwordHUDRow: View {
+    @Binding var choice: String   // "classic" | "sword"
+    let fixedByEnv: Bool
+
+    static var isSword: Bool {
+        ((info("DMGameTitleID") as? String) ?? "").uppercased() == "0100ABF008968000"
+    }
+    static var saved: String {
+        if let env = getenv("DM_HUD") { return String(cString: env) == "sword" ? "sword" : "classic" }
+        return UserDefaults.standard.string(forKey: "launcher.DM_HUD") == "sword" ? "sword" : "classic"
+    }
+    static func apply(choice: String, fixedByEnv: Bool) {
+        guard isSword, !fixedByEnv else { return }
+        UserDefaults.standard.set(choice, forKey: "launcher.DM_HUD")
+        setenv("DM_HUD", choice, 1)
+        fputs("launcher: DM_HUD=\(choice)\n", stderr)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            RowLabel(icon: "gamecontroller", changed: choice == "sword", changedHelp: "Sword HUD on") {
+                HStack(spacing: 6) {
+                    Text("Touch HUD")
+                    InfoButton(title: "Touch HUD",
+                               text: "Sword HUD is the custom glassy layout (Poké Ball A button, Y = Whistle, + = Rotom Bike). Classic is the standard touch controls. A controller still hides touch controls.")
+                }
+                if fixedByEnv {
+                    Text("Set by env.txt (DM_HUD)").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 8)
+            Picker("Touch HUD", selection: $choice) {
+                Text("Classic").tag("classic")
+                Text("Sword").tag("sword")
+            }
+            .pickerStyle(.segmented)
+            .fixedSize()
+            .disabled(fixedByEnv)
+        }
+    }
+}
+
 private struct LauncherView: View {
     @ObservedObject var m: LauncherModel
     let play: () -> Void
@@ -63,6 +110,8 @@ private struct LauncherView: View {
     @State private var pickingCloudFolder = false
     @State private var cloudFolder = ""
     @State private var cloudNote = ""
+    @State private var showingMods = false
+    @State private var hudChoice = SwordHUDRow.saved
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let publisher: String? = LauncherPublisher.read()
@@ -98,6 +147,7 @@ private struct LauncherView: View {
         }
         .background(Surface.ground.ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showingMods) { ModManagerView() }
         // Native fileImporter above the landscape/portrait split: presents UIDocumentPickerViewController directly (not embedded as a child of a SwiftUI sheet host), avoids per-row Section modifiers (LNPANDY/NX2Apple#315), and keeps picker identity across orientation changes (seedds/nxnative#3278).
         .fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
             switch result {
@@ -163,6 +213,8 @@ private struct LauncherView: View {
             Text(([Self.publisher] + ["Ver. \((info("CFBundleShortVersionString") as? String) ?? "1.0")"]).compactMap { $0 }.joined(separator: " · "))
                 .font(.callout).foregroundStyle(.secondary).lineLimit(1)
             playButton
+            Button { showingMods = true } label: { Label("Game Mods", systemImage: "square.stack.3d.up") }
+                .buttonStyle(.bordered)
         }
     }
 
@@ -192,6 +244,9 @@ private struct LauncherView: View {
                         choose: { pickingCloudFolder = true },
                         clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
                     )
+                    if SwordHUDRow.isSword {
+                        SwordHUDRow(choice: $hudChoice, fixedByEnv: m.fixed.contains("DM_HUD"))
+                    }
                 }
                 if PrewarmManifestUpdate.available || PrewarmUpload.available {
                     Box {
@@ -294,6 +349,7 @@ private struct LauncherView: View {
 
     private func go(_ choice: String?) {
         asking = nil
+        SwordHUDRow.apply(choice: hudChoice, fixedByEnv: m.fixed.contains("DM_HUD"))
         AccountUsers.applyToEnv()
         if let choice { setenv("DM_SAVE_SYNC_CHOICE", choice, 1); fputs("launcher: DM_SAVE_SYNC_CHOICE=\(choice)\n", stderr) }
         play()

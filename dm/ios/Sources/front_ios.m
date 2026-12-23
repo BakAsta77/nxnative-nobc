@@ -29,6 +29,7 @@ void dm_gamepad_inactive(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
+#import "DmSwordHUDGlue.h"   // Sword custom touch HUD (DM_HUD=sword; no-op for other titles)
 #include "ios_audio_channels.h"
 
 void front_ios_boot(void);
@@ -101,6 +102,7 @@ static UILabel *front_ios_fps_label(void);
 @interface DmRootVC : UIViewController
 @property (nonatomic, strong) DmGameView *game;
 @property (nonatomic, strong) UIView *pad;
+@property (nonatomic, strong) DmSwordHUDView *swordHUD;   // nil unless DM_HUD=sword on Sword
 @property (nonatomic, strong) UILabel *fps;
 @property (nonatomic) BOOL launched;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
@@ -208,6 +210,10 @@ static void launcher_done(void) { [g_root startGame]; }
     self.pad = dm_gamepad_view(self.view.bounds);
     self.pad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.pad];
+    // Sword custom HUD above the pad (the launcher's Touch HUD row / DM_HUD set it before Play;
+    // dm_sword_hud_attach returns nil otherwise and classic controls stay). It feeds DmGamepad.m's
+    // publish() through dm_touch_hud_set and hides/releases with the classic controls.
+    self.swordHUD = dm_sword_hud_attach(self.view, dm_sword_hud_delegate());
     const char *fps = getenv("DM_SHOW_FPS");
     [self showFPS:fps ? atoi(fps) != 0 : [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DMShowFPS"] boolValue]];
     [self.view setNeedsLayout]; [self.view layoutIfNeeded];

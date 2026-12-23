@@ -25,6 +25,13 @@ void dm_pad_opacity_set(int pct);
 bool dm_pad_custom_changed(void);   // any touch customization differs from default
 void dm_pad_custom_reset(void);   // restores all touch customizations to defaults
 void dm_gamepad_touch_feedback(bool on);   // DM_TOUCH_HAPTICS
+// Sword custom touch HUD (DmSwordHUDGlue.m, DM_HUD=sword, Sword title only): an external touch
+// source OR'd into DmGamepad.m's publish() beside the classic touch gamepad, keyboard and shake,
+// so dm_input_set keeps one writer. Buttons are DM_BTN_* bits (dm_input.h); axes -32767..32767, up positive.
+void dm_touch_hud_set(unsigned long long buttons, int lx, int ly, int rx, int ry);
+void dm_touch_hud_clear(void);
+void dm_gamepad_hud_mode(bool on);   // classic controls hidden, classic gear kept centred (the HUD gear touch falls through to it); the HUD hides/releases with the classic controls via the notification below
+#define DM_TOUCH_CONTROLS_HIDDEN_NOTIFICATION "DmTouchControlsHidden"   // userInfo: @"hidden" (controller/keyboard/Tap), @"release" (reset/inactive: release held HUD inputs)
 bool dm_setting_live(const char *env, const char *value);   // front_ios.m: value NULL asks whether the running game takes env at once; otherwise applies it
 #ifdef __cplusplus
 }

@@ -1,0 +1,191 @@
+import Foundation
+import ZIPFoundation
+
+struct ModSelection: Codable, Equatable {
+    var order: [String] = []
+    var enabled: [String] = []
+}
+
+struct ModState: Codable {
+    var order: [String] = []
+    var enabled: [String] = []
+    var previous: ModSelection?
+    var selection: ModSelection {
+        get { ModSelection(order: order, enabled: enabled) }
+        set { order = newValue.order; enabled = newValue.enabled }
+    }
+}
+
+struct ModError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+    init(_ message: String) { self.message = message }
+}
+
+// The manager owns only its state and installed copies. Imported ZIPs and the base RomFS stay in place.
+struct ModStore {
+    let root: URL
+    let titleID: String?
+    private let fm = FileManager.default
+    init(root: URL, titleID: String? = nil) {
+        self.root = root
+        self.titleID = titleID?.uppercased()
+    }
+    private var stateURL: URL { root.appendingPathComponent(".manager.json") }
+    private var trash: URL { root.appendingPathComponent(".manager-trash", isDirectory: true) }
+    static var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+    static var current: ModStore {
+        ModStore(root: documents.appendingPathComponent("Mods", isDirectory: true),
+                 titleID: Bundle.main.object(forInfoDictionaryKey: "DMGameTitleID") as? String)
+    }
+
+    private func isTitleID(_ value: String) -> Bool {
+        value.count == 16 && value.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) }
+    }
+
+    private func checkTitle(_ value: String) throws {
+        guard isTitleID(value) else { throw ModError("The ZIP has an invalid game title ID.") }
+        guard let titleID else { throw ModError("This port has no title ID for matching this ZIP.") }
+        guard value.uppercased() == titleID else { throw ModError("This archive is for a different game.") }
+    }
+
+    private func directory(_ url: URL) -> Bool {
+        guard let a = try? fm.attributesOfItem(atPath: url.path) else { return false }
+        return a[.type] as? FileAttributeType == .typeDirectory
+    }
+
+    private func folders() throws -> [String] {
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        return try fm.contentsOfDirectory(atPath: root.path).filter { name in
+            !name.hasPrefix(".") && !name.contains(":") &&
+                directory(root.appendingPathComponent(name)) &&
+                directory(root.appendingPathComponent(name).appendingPathComponent("romfs"))
+        }.sorted { $0.compare($1, options: .literal) == .orderedAscending }
+    }
+
+    func load() throws -> ModState {
+        let names = try folders()
+        var state = ModState()
+        if fm.fileExists(atPath: stateURL.path) {
+            state = try JSONDecoder().decode(ModState.self, from: Data(contentsOf: stateURL))
+        }
+        let oldOrder = state.order
+        var seen = Set<String>()
+        state.order = (oldOrder.filter { names.contains($0) } + names).filter { seen.insert($0).inserted }
+        state.enabled = state.order.filter { state.enabled.contains($0) || !oldOrder.contains($0) }
+        return state
+    }
+
+    private func write(_ state: ModState) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(state).write(to: stateURL, options: .atomic)
+    }
+
+    func change(_ selection: ModSelection) throws {
+        var state = try load()
+        guard state.selection != selection else { return }
+        state.previous = state.selection
+        state.selection = selection
+        try write(state)
+    }
+
+    func undo() throws {
+        var state = try load()
+        guard let previous = state.previous else { throw ModError("There is no change to undo.") }
+        let current = state.selection
+        state.selection = previous
+        state.previous = current
+        try write(state)
+    }
+
+    func delete(_ name: String) throws {
+        var state = try load()
+        guard state.order.contains(name) else { throw ModError("Mod not found.") }
+        state.enabled.removeAll { $0 == name }
+        state.previous = nil
+        try write(state) // disable before moving the installed copy
+        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
+        let original = root.appendingPathComponent(name)
+        let removed = trash.appendingPathComponent(UUID().uuidString)
+        try fm.moveItem(at: original, to: removed)
+        state.order.removeAll { $0 == name }
+        do { try write(state) }
+        catch {
+            try? fm.moveItem(at: removed, to: original)
+            throw error
+        }
+        try? fm.removeItem(at: removed) // retried when the manager opens
+    }
+
+    func finishDeletion() {
+        guard directory(trash), let entries = try? fm.contentsOfDirectory(at: trash, includingPropertiesForKeys: nil) else { return }
+        for entry in entries { try? fm.removeItem(at: entry) }
+    }
+
+    func install(_ zip: URL) throws {
+        let scoped = zip.startAccessingSecurityScopedResource()
+        defer { if scoped { zip.stopAccessingSecurityScopedResource() } }
+        let archive = try Archive(url: zip, accessMode: .read)
+        var files: [(Entry, [String])] = []
+        var prefix: String?
+        var paths = Set<String>()
+        for entry in archive {
+            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            guard let index = parts.firstIndex(where: { $0.lowercased() == "romfs" }) else { continue }
+            if let contents = parts[..<index].firstIndex(where: { ["contents", "titles"].contains($0.lowercased()) }) {
+                guard contents + 1 < index else { throw ModError("The mod folder is missing a game title ID.") }
+                try checkTitle(parts[contents + 1])
+            } else if parts[..<index].contains(where: { $0.lowercased() == "atmosphere" }) {
+                throw ModError("The Atmosphère folder is missing a game title ID.")
+            } else if index > 0, isTitleID(parts[index - 1]) {
+                try checkTitle(parts[index - 1])
+            }
+            let candidate = parts.prefix(index + 1).joined(separator: "/")
+            if let prefix, prefix != candidate { throw ModError("The ZIP contains multiple RomFS roots.") }
+            prefix = candidate
+            let relative = Array(parts.dropFirst(index + 1))
+            if relative.isEmpty || entry.type == .directory { continue }
+            guard entry.type == .file, !entry.path.contains("\\"),
+                  !relative.contains(where: { $0 == "." || $0 == ".." || $0.contains(":") }) else {
+                throw ModError("The ZIP contains an unsupported file path.")
+            }
+            guard paths.insert(relative.joined(separator: "/")).inserted else { throw ModError("The ZIP contains duplicate files.") }
+            files.append((entry, relative))
+        }
+        guard !files.isEmpty else { throw ModError("No compatible romfs files were found in the ZIP.") }
+        var state = try load()
+        let base = zip.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let stem = base.isEmpty ? "Mod" : base
+        var name = stem
+        var number = 2
+        while fm.fileExists(atPath: root.appendingPathComponent(name).path) {
+            name = "\(stem) \(number)"; number += 1
+        }
+        let stage = root.appendingPathComponent(".install-\(UUID().uuidString)", isDirectory: true)
+        let romfs = stage.appendingPathComponent("romfs", isDirectory: true)
+        try fm.createDirectory(at: romfs, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stage) }
+        for (entry, relative) in files {
+            let destination = relative.reduce(romfs) { $0.appendingPathComponent($1) }
+            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard !fm.fileExists(atPath: destination.path) else { throw ModError("The ZIP contains conflicting files.") }
+            _ = try archive.extract(entry, to: destination)
+        }
+        let installed = root.appendingPathComponent(name, isDirectory: true)
+        let before = state.selection
+        try fm.moveItem(at: stage, to: installed)
+        state.order.insert(name, at: 0)
+        state.enabled.insert(name, at: 0)
+        var undo = before
+        undo.order.append(name) // undo disables the imported copy
+        state.previous = undo
+        do { try write(state) }
+        catch {
+            try? fm.removeItem(at: installed)
+            throw error
+        }
+    }
+}

@@ -2018,6 +2018,26 @@ static int vf_open(const char *path, int mode, uint64_t *out) {
 }
 
 // ---------- Files ----------
+// Record distinct Documents mod files actually opened, for the iOS mod manager's previous-session view.
+static void log_document_mod_open(const char *guest, const char *host) {
+    const char *root = getenv("DM_DOCUMENT_MODS");
+    if (!root || !*root) return;
+    size_t n = strlen(root);
+    if (strncmp(host, root, n) || host[n] != '/') return;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static char seen[256][1024];
+    static size_t count;
+    int report = 0;
+    pthread_mutex_lock(&lock);
+    size_t i = 0;
+    for (; i < count; i++) if (!strcmp(seen[i], host)) break;
+    if (i == count && count < sizeof seen / sizeof seen[0]) {
+        strlcpy(seen[count++], host, sizeof seen[0]);
+        report = 1;
+    }
+    pthread_mutex_unlock(&lock);
+    if (report) LOG("[mods] opened %s => %s", guest, host + n + 1);
+}
 HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
     Result (*sdk_open)(uint64_t *, const char *, int) = sdk_path_call(path, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci");
     if (sdk_open) return sdk_opened(sdk_open(out, path, mode), out, "_ZN2nn2fs9CloseFileENS0_10FileHandleE");
@@ -2049,6 +2069,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
       }
       atomic_store(&g_fgen[fd], gen); atomic_store(&g_ftxn[fd], token); }
     fslog_open(FD_HANDLE(fd), path);
+    log_document_mod_open(path, hp);
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
     return RES_OK;
 }
