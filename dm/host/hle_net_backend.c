@@ -569,7 +569,8 @@ static void lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
             atomic_store_explicit(&g_lw_room_dead, 1, memory_order_release);
         }
         if (code == 5) {   // RESUME seat gone: next reconnect is a fresh JOIN/CREATE (new vip possible)
-            pthread_mutex_lock(&g_lw_lock); g_lw_token = 0; g_lw_index = -1; pthread_mutex_unlock(&g_lw_lock);
+            pthread_mutex_lock(&g_lw_lock); g_lw_token=0; g_lw_code[0]=0; pthread_mutex_unlock(&g_lw_lock);
+            atomic_store_explicit(&g_lw_room_dead, 1, memory_order_release);   // expired launcher seat -> fresh CREATE
         }
         break;
     }
@@ -625,6 +626,13 @@ static void lw_send_hello(void) {   // RESUME if we hold a seat, else JOIN DM_RO
     const char *gid = getenv("DM_LANYWHERE_GAME_ID");
     uint64_t game = gid ? strtoull(gid, NULL, 0) : 0;
     pthread_mutex_lock(&g_lw_lock);
+    if (!g_lw_token && !g_lw_code[0]) {   // launcher pre-created room: seed seat for RESUME (60s grace)
+        const char *tok = getenv("DM_LANYWHERE_TOKEN"); char join[7];
+        if (tok && *tok && lw_join_code(join)) {
+            g_lw_token = (uint32_t)strtoul(tok, NULL, 10); memcpy(g_lw_code, join, 7);
+            fprintf(stderr, "lanywhere: launcher room %s, resuming host seat\n", join);
+        }
+    }
     uint32_t token = g_lw_token; char code[7]; memcpy(code, g_lw_code, 7);
     pthread_mutex_unlock(&g_lw_lock);
     if (token && code[0]) {

@@ -98,8 +98,7 @@ private struct SwordHUDRow: View {
     }
 }
 
-/// LANywhere Online Room: explicit Host (create; code appears in log after
-/// Play) vs Join (enter host's 6-letter code). Persists as
+/// LANywhere Online Room: explicit Host (Generate Code in launcher; Play within 60s) vs Join (enter host's 6-letter code). Persists as
 /// launcher.DM_ROOM / launcher.DM_LANYWHERE / launcher.DM_ROOM_MODE;
 /// env.txt DM_ROOM/DM_NETWORK win.
 private struct RoomCodeRow: View {
@@ -125,18 +124,73 @@ private struct RoomCodeRow: View {
         UserDefaults.standard.set(clean, forKey: "launcher.DM_ROOM")
         guard enabled else { return }
         setenv("DM_NETWORK", "lanywhere", 1)
-        if mode == "join" && clean.count == 6 { setenv("DM_ROOM", clean, 1) } else { unsetenv("DM_ROOM") }
-        fputs("launcher: DM_NETWORK=lanywhere mode=\(mode) DM_ROOM=\(mode == "join" && clean.count == 6 ? clean : "(host/create; code in log)")\n", stderr)
+        unsetenv("DM_LANYWHERE_TOKEN")
+        if mode == "join" && clean.count == 6 { setenv("DM_ROOM", clean, 1) }
+        else if mode == "host", let host = freshHostRoom() {
+            setenv("DM_ROOM", host.code, 1); setenv("DM_LANYWHERE_TOKEN", String(host.token), 1)
+        } else { unsetenv("DM_ROOM") }
+        fputs("launcher: DM_NETWORK=lanywhere mode=\(mode) DM_ROOM=\(String(cString: getenv("DM_ROOM") ?? "(host/create)"))\n", stderr)
     }
+
+    /// Host room pre-created from the launcher: server assigns the code on
+    /// CREATE; we keep code+token and hand them to the backend, which RESUMEs
+    /// the same seat (60s grace) when Play is pressed promptly.
+    static func freshHostRoom() -> (code: String, token: UInt32)? {
+        let d = UserDefaults.standard
+        guard let code = d.string(forKey: "launcher.DM_HOST_CODE"), code.count == 6 else { return nil }
+        let token = UInt32(d.integer(forKey: "launcher.DM_HOST_TOKEN"))
+        let at = d.double(forKey: "launcher.DM_HOST_AT")
+        guard token != 0, Date().timeIntervalSince1970 - at < 50 else { return nil }
+        return (code, token)
+    }
+    static func createHostRoom(completion: @escaping (String?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var result: String? = nil
+            defer { DispatchQueue.main.async { completion(result) } }
+            let server = getenv("DM_LANYWHERE_SERVER").map { String(cString: $0) } ?? "129.38.114.182:11460"
+            let parts = server.split(separator: ":"); guard parts.count == 2, let port = UInt16(parts[1]) else { return }
+            let fd = socket(AF_INET, SOCK_STREAM, 0); guard fd >= 0 else { return }
+            defer { close(fd) }
+            var tv = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_in(); addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian
+            guard inet_pton(AF_INET, String(parts[0]), &addr.sin_addr) == 1 else { return }
+            let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+            guard ok == 0 else { return }
+            // CREATE frame: u16le len | 0x01 | u64le game=0 | nick[32] | feat=1
+            var frame: [UInt8] = [42, 0, 0x01] + [UInt8](repeating: 0, count: 8)
+            var nick = [UInt8](repeating: 0, count: 32)
+            for (i, b) in "Banana".utf8.enumerated() { nick[i] = b }
+            frame += nick + [1]
+            guard frame.withUnsafeBufferPointer({ send(fd, $0.baseAddress, frame.count, 0) }) == frame.count else { return }
+            var buf = [UInt8](repeating: 0, count: 4096); var got = 0
+            while got < 27 {
+                let n = recv(fd, &buf[got], buf.count - got, 0); guard n > 0 else { return }; got += n
+                if got >= 3, buf[2] != 0x81 { return }   // not ROOM (ERROR etc.)
+            }
+            // ROOM body at buf[3...]: code[6], index, ip u32le, token u32le
+            let code = String(bytes: buf[3..<9], encoding: .ascii) ?? ""
+            let token = UInt32(buf[14]) | UInt32(buf[15]) << 8 | UInt32(buf[16]) << 16 | UInt32(buf[17]) << 24
+            guard code.count == 6, token != 0 else { return }
+            let d = UserDefaults.standard
+            d.set(code, forKey: "launcher.DM_HOST_CODE"); d.set(Int(token), forKey: "launcher.DM_HOST_TOKEN")
+            d.set(Date().timeIntervalSince1970, forKey: "launcher.DM_HOST_AT")
+            result = code
+        }
+    }
+    @State private var hostCode: String? = RoomCodeRow.freshHostRoom()?.code
+    @State private var creating = false
+    @State private var createFailed = false
     var body: some View {
         HStack(spacing: 12) {
             RowLabel(icon: "wifi", changed: enabled, changedHelp: "Online room on") {
                 HStack(spacing: 6) {
                     Text("Online Room")
                     InfoButton(title: "Online Room",
-                               text: "Play over the internet: Host creates a room and shares the code shown in the log after Play; Join enters that 6-letter code here. Both press Play, then Y-Comm Link Trade with the same trade code.")
+                               text: "Play over the internet: Host taps Generate Code and shares it; Join enters that 6-letter code here. Host presses Play within 60 seconds of generating. Then Y-Comm Link Trade with the same trade code.")
                 }
-                Text(fixedByEnv ? "Set by env.txt (DM_ROOM)" : (mode == "host" ? "Host: code appears in log after Play" : "Join: enter host's 6-letter code"))
+                Text(fixedByEnv ? "Set by env.txt (DM_ROOM)" : (mode == "host" ? (hostCode.map { "Room code: \($0) — Play within 60s" } ?? (createFailed ? "Could not create room, try again" : "Host: tap Generate Code")) : "Join: enter host's 6-letter code"))
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
@@ -145,6 +199,19 @@ private struct RoomCodeRow: View {
                 Text("Join").tag("join")
             }
             .pickerStyle(.segmented).fixedSize().disabled(fixedByEnv || !enabled)
+            if mode == "host" {
+                if let hostCode {
+                    Text(hostCode).font(.headline.monospaced()).textSelection(.enabled)
+                    Button("Copy") { UIPasteboard.general.string = hostCode }.disabled(fixedByEnv || !enabled)
+                }
+                Button(creating ? "Creating…" : (hostCode == nil ? "Generate Code" : "New Code")) {
+                    creating = true; createFailed = false
+                    RoomCodeRow.createHostRoom { code in
+                        creating = false; hostCode = code; createFailed = code == nil
+                        if code != nil { enabled = true }
+                    }
+                }.disabled(fixedByEnv || creating)
+            }
             if mode == "join" {
             TextField("CODE", text: $code)
                 .textInputAutocapitalization(.characters).autocorrectionDisabled()
