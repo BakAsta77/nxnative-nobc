@@ -152,6 +152,19 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         if (!stick && [name isEqualToString:kStick]) continue;
         CGRect r = [self rectForName:name in:safe];
         CGFloat radius = r.size.width / 2;
+        // Non-overlapping hit regions: cap at half the distance to the
+        // nearest other visible centre, so two buttons can never both
+        // claim the same point (custom layouts included).
+        for (NSUInteger j = 0; j < kDefCount; j++) {
+            if (j == i) continue;
+            NSString *other = @(kDefs[j].name);
+            if (![self visible:other] || [other isEqualToString:@"Gear"]) continue;
+            if (!stick && [other isEqualToString:kStick]) continue;
+            CGRect or_ = [self rectForName:other in:safe];
+            CGFloat half = hypot(CGRectGetMidX(r) - CGRectGetMidX(or_),
+                                 CGRectGetMidY(r) - CGRectGetMidY(or_)) / 2;
+            if (half > 0) radius = MIN(radius, half);
+        }
         CGFloat slop = MIN(14, radius * 0.4);
         CGFloat dist = hypot(point.x - CGRectGetMidX(r), point.y - CGRectGetMidY(r));
         if (dist <= radius + slop && dist / (radius + slop) < bestRatio) {
@@ -438,20 +451,20 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
             continue;
         }
         NSNumber *cur = self.touchButton[@((uintptr_t)t)];
-        if (cur) { // slide onto a neighbouring button transfers the press
-            NSString *name = [self pickAt:p includeStick:NO];
-            if (name && [self defForName:name]->button != cur.integerValue) {
-                CGRect safe = self.safeRect;
-                const DmHUDDef *curDef = NULL;
-                for (NSUInteger i = 0; i < kDefCount; i++)
-                    if (kDefs[i].button == cur.integerValue) curDef = &kDefs[i];
+        if (cur) {
+            // Per-touch ownership: a touch owns the button it started on
+            // until end/cancel. Sliding off it releases that button and
+            // acquires nothing -- transferring to a neighbour is how a
+            // Y tap could become an unintended B/back press.
+            CGRect safe = self.safeRect;
+            const DmHUDDef *curDef = NULL;
+            for (NSUInteger i = 0; i < kDefCount; i++)
+                if (kDefs[i].button == cur.integerValue) curDef = &kDefs[i];
+            if (curDef) {
                 CGRect cr = [self rectForName:@(curDef->name) in:safe];
                 if (hypot(p.x - CGRectGetMidX(cr), p.y - CGRectGetMidY(cr)) > cr.size.width * 0.625) {
                     [self.touchButton removeObjectForKey:@((uintptr_t)t)];
-                    [self releaseButton:cur];
-                    DmSwordHUDButton b = [self defForName:name]->button;
-                    self.touchButton[@((uintptr_t)t)] = @(b);
-                    [self setButton:b pressed:YES];
+                    [self releaseButton:cur];   // refcounted: other fingers keep it
                 }
             }
         }

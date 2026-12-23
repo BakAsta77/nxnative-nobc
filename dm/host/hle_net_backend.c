@@ -408,6 +408,8 @@ static char g_lw_code[7];                                            // room cod
 static int g_lw_index = -1;
 static uint32_t g_lw_member_vip[LW_MAX_MEMBERS];                     // network order, 0 = empty seat
 static _Atomic int g_lw_registered;
+static _Atomic int g_lw_room_dead;   // ERROR 1: room gone; next hello CREATEs a fresh code
+static int lw_ready(void) { return atomic_load_explicit(&g_lw_registered, memory_order_acquire) && g_relay_vip_n; }
 static uint64_t g_lw_last_wait;
 static void lw_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void lw_put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
@@ -440,7 +442,7 @@ static int lw_tcp_send_frame(uint8_t type, const void *body, size_t len) {
     return rc;
 }
 int dm_lanywhere_send_ldn(uint8_t ldn_msg, const void *data, size_t len, uint32_t dst_n) {
-    if (!lw_mode() || len + 2 > LW_TCP_MAX_FRAME) return -1;
+    if (!lw_mode() || !lw_ready() || len + 2 > LW_TCP_MAX_FRAME) return -1;   // gate LDN on ROOM+UDP REGISTERED
     uint8_t dest = 0xff;   // broadcast / unknown seat: all other members (server drops non-hosts' SYNC etc. in hle_ldn)
     if (dst_n && dst_n != INADDR_BROADCAST && dst_n != g_relay_bcast_n) {
         pthread_mutex_lock(&g_lw_lock);
@@ -458,7 +460,7 @@ static int lw_send_data(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, co
     pthread_mutex_lock(&g_lw_lock);
     uint32_t token = g_lw_token; int udp = g_relay_sock;
     pthread_mutex_unlock(&g_lw_lock);
-    if (udp < 0 || !token || !g_relay_vip_n) return -1;
+    if (udp < 0 || !token || !lw_ready()) return -1;
     if (len > LW_MAX_PAYLOAD) {
         static _Atomic int logn;
         if (atomic_fetch_add(&logn, 1) < 8)
@@ -485,6 +487,7 @@ static void lw_udp_send_simple(uint8_t type) {   // REGISTER / KEEPALIVE
 // (12-byte header: u32 magic, u8 type, u8 comp=0, u16 len, u16 dlen=0, u16 0; host/LE fields as ldn_encode).
 static void lw_deliver_ldn(uint32_t src_n, uint8_t ldn_msg, const uint8_t *data, size_t len) {
     if (ldn_msg < 1 || ldn_msg > 5 || len > 1536) return;
+    if (ldn_msg != 5 && !lw_ready()) return;   // DISCONNECT always passes so stale peers clear
     uint16_t dst_port = ldn_msg == 2 ? 11453 : ldn_msg == 4 ? 11454 : 11452;
     uint8_t frame[12 + 1536];
     uint32_t magic = 0x11451400u; uint16_t blen = (uint16_t)len;
@@ -516,6 +519,9 @@ static void lw_on_room(const uint8_t *b, size_t n) {
     atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
     lw_udp_send_simple(0x01);   // REGISTER now; supervisor repeats until REGISTERED
     char vip[INET_ADDRSTRLEN]; struct in_addr a = {.s_addr = vip_n};
+    atomic_store_explicit(&g_lw_room_dead, 0, memory_order_release);
+    fprintf(stderr, "lanywhere: state=%s room=%s seat=%d members=%u (waiting for UDP REGISTERED)\n",
+            index == 0 ? "hosting" : "joined", code, index, count);
     fprintf(stderr, "lanywhere: %s room %s seat %d vip %s/16 members %u\n",
             resumed ? "resumed" : "joined", code, index,
             inet_ntop(AF_INET, &a, vip, sizeof vip) ? vip : "?", count);
@@ -552,6 +558,16 @@ static void lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
     case 0x85: {   // ERROR {u8 code, text}
         int code = n ? b[0] : 0;
         fprintf(stderr, "lanywhere: server error %d %.*s\n", code, (int)(n > 1 ? n - 1 : 0), b + 1);
+        if (code == 1) {   // room does not exist: surface it, drop identity/peers, CREATE fresh code on reconnect
+            fprintf(stderr, "lanywhere: ERROR 1 room not found -- LDN gated off, creating a fresh room on reconnect (share the new code)\n");
+            pthread_mutex_lock(&g_lw_lock);
+            g_lw_token = 0; g_lw_index = -1; g_lw_code[0] = 0;
+            memset(g_lw_member_vip, 0, sizeof g_lw_member_vip);
+            pthread_mutex_unlock(&g_lw_lock);
+            g_relay_vip_n = 0;
+            atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
+            atomic_store_explicit(&g_lw_room_dead, 1, memory_order_release);
+        }
         if (code == 5) {   // RESUME seat gone: next reconnect is a fresh JOIN/CREATE (new vip possible)
             pthread_mutex_lock(&g_lw_lock); g_lw_token = 0; g_lw_index = -1; pthread_mutex_unlock(&g_lw_lock);
         }
@@ -566,7 +582,7 @@ static void lw_on_udp(const uint8_t *pkt, size_t n) {
     if (n < 5 || lw_get32(pkt) != 0x594e414cu) return;
     if (pkt[4] == 0x81) {   // REGISTERED
         if (!atomic_exchange_explicit(&g_lw_registered, 1, memory_order_acq_rel))
-            fprintf(stderr, "lanywhere: UDP registered\n");
+            fprintf(stderr, "lanywhere: UDP registered, state=ready (LDN gate open)\n");
         return;
     }
     if (pkt[4] != 0x82 || n < 13) return;   // DATA {u32le src_ip, u16le src_port, u16le dst_port, payload}
@@ -618,7 +634,11 @@ static void lw_send_hello(void) {   // RESUME if we hold a seat, else JOIN DM_RO
         return;
     }
     char join[7];
-    if (lw_join_code(join)) {
+    if (atomic_load_explicit(&g_lw_room_dead, memory_order_acquire)) {
+        fprintf(stderr, "lanywhere: state=recovering, CREATE fresh room after ERROR 1\n");
+        uint8_t body[41]; lw_put64(body, game); memcpy(body + 8, nick, 32); body[40] = 1;
+        (void)lw_tcp_send_frame(0x01, body, sizeof body);
+    } else if (lw_join_code(join)) {
         uint8_t body[47]; memcpy(body, join, 6); memcpy(body + 6, nick, 32);
         lw_put64(body + 38, game); body[46] = 1;   // features bit0: 10.13.0.0/16 network
         fprintf(stderr, "lanywhere: JOIN room %s as %.32s\n", join, nick);
@@ -694,6 +714,7 @@ static void *lw_supervisor_thread(void *unused) {
         uint64_t last_ping = net_ms(), last_udp = 0;
         int alive = 1;
         while (alive) {
+            if (atomic_load_explicit(&g_lw_room_dead, memory_order_acquire)) break;   // reconnect -> fresh CREATE
             struct pollfd pfds[2] = {{.fd = tcp, .events = POLLIN}, {.fd = udp, .events = POLLIN}};
             int r = poll(pfds, 2, 250);
             uint64_t now = net_ms();
@@ -730,6 +751,16 @@ static void *lw_supervisor_thread(void *unused) {
                     if (have == sizeof buf) break;   // unparseable stream
                 }
             }
+        }
+        {   // clear stale peers on departure; own seat/token/vip kept for RESUME grace
+            uint32_t peers[LW_MAX_MEMBERS];
+            pthread_mutex_lock(&g_lw_lock);
+            memcpy(peers, g_lw_member_vip, sizeof peers);
+            memset(g_lw_member_vip, 0, sizeof g_lw_member_vip);
+            if (g_lw_index >= 0 && g_lw_index < LW_MAX_MEMBERS) g_lw_member_vip[g_lw_index] = g_relay_vip_n;
+            pthread_mutex_unlock(&g_lw_lock);
+            for (int i = 0; i < LW_MAX_MEMBERS; i++)
+                if (peers[i] && peers[i] != g_relay_vip_n) lw_deliver_ldn(peers[i], 5, NULL, 0);
         }
         pthread_mutex_lock(&g_lw_lock);
         if (g_lw_tcp == tcp) g_lw_tcp = -1;
