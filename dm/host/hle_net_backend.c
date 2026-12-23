@@ -17,8 +17,10 @@
 #include <limits.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -38,7 +40,8 @@ typedef struct { int32_t fd; int16_t events, revents; } nx_pollfd;
 _Static_assert(sizeof(nx_addr) == 16, "Horizon sockaddr_in");
 _Static_assert(sizeof(nx_pollfd) == 8, "Horizon pollfd");
 
-typedef enum { NET_UNCONNECTED, NET_NATIVE_PEER, NET_BROADCAST_PEER } net_connection;
+typedef enum { NET_UNCONNECTED, NET_NATIVE_PEER, NET_BROADCAST_PEER, NET_RELAY_PEER } net_connection;
+typedef struct relay_rx relay_rx;   // relay guest-UDP receive queue node (defined with the relay core below)
 // The native descriptor stays open while a guest slot is used. A call borrows a duplicate under the lock, so a Close on another thread never closes a descriptor that is in use,
 // and the slot's generation tells a waiter that its socket was closed (or the slot reused) while it waited.
 // type is the socket's (1 stream, 2 datagram) or NET_EVENT for an event descriptor (dm_net_eventfd below): native is then the read end of a local socket pair, peer its write
@@ -53,13 +56,19 @@ typedef struct {
     uint16_t conn_port;
     unsigned scope;   // the interface IP_BOUND_IF pins in LAN mode, 0 for none
     int listener;
+    int relay, reuse;   // virtual UDP socket in DM_NETWORK=relay: native/peer are a wakeup socketpair, datagrams queue in rx_*
+    int shutdown_rd, shutdown_wr;
+    uint16_t bound_port;   // host order, relay slots only
+    relay_rx *rx_head, *rx_tail;
+    int rx_count;
     int no_offload;   // SO_NO_OFFLOAD (0x4000) | SO_NO_DDP (0x8000) as set: FreeBSD's offload hints, which macOS does not have (dm_net_sockopt)
 } net_slot;
-typedef struct { int fd, slot, nonblock, type; uint64_t generation; int64_t send_ms, recv_ms; } net_ref;
+typedef struct { int fd, slot, nonblock, type, relay; uint64_t generation; int64_t send_ms, recv_ms; } net_ref;
 static net_slot g_net[NET_SLOTS];
 static pthread_mutex_t g_net_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static dm_net_mode_t g_net_mode;
+static int relay_start_internal(void);
 static _Atomic int g_net_known;
 static pthread_once_t g_net_once = PTHREAD_ONCE_INIT;
 static _Atomic(const dm_lan_hooks_t *) g_lan_hooks;
@@ -77,13 +86,17 @@ static const dm_lan_hooks_t *net_lan_hooks(void) {
 static void net_read_mode(void) {
     const char *s = getenv("DM_NETWORK");
     if (s && !strcmp(s, "lan")) g_net_mode = DM_NET_LAN;
+    else if (s && !strcmp(s, "internet")) g_net_mode = DM_NET_INTERNET;
+    else if (s && !strcmp(s, "relay")) g_net_mode = DM_NET_RELAY;
+    else if (s && !strcmp(s, "lanywhere")) g_net_mode = DM_NET_LANYWHERE;
     else if (s && !strcmp(s, "online")) g_net_mode = DM_NET_ONLINE;
     else g_net_mode = DM_NET_OFF;
-    if (g_net_mode == DM_NET_LAN) {
+    if (g_net_mode == DM_NET_LAN || g_net_mode == DM_NET_INTERNET) {
         const dm_lan_hooks_t *h = net_lan_hooks();
         if (h && h->start) h->start();
     }
     atomic_store_explicit(&g_net_known, 1, memory_order_release);
+    if (g_net_mode == DM_NET_RELAY || g_net_mode == DM_NET_LANYWHERE) (void)relay_start_internal();   // register before the game scans
 }
 dm_net_mode_t dm_net_mode(void) {
     if (atomic_load_explicit(&g_net_known, memory_order_acquire)) return g_net_mode;
@@ -129,7 +142,7 @@ static int net_borrow_raw(int guest, net_ref *r, int any) {
     int fd = fcntl(s.native, F_DUPFD_CLOEXEC, 0), err = errno;
     pthread_mutex_unlock(&g_net_lock);
     if (fd < 0) { int e = net_errno(err); return e ? e : 5; }
-    *r = (net_ref){.fd = fd, .slot = slot, .nonblock = s.nonblock, .type = s.type,
+    *r = (net_ref){.fd = fd, .slot = slot, .nonblock = s.nonblock, .type = s.type, .relay = s.relay,
         .generation = s.generation, .send_ms = s.send_ms, .recv_ms = s.recv_ms}; return 0;
 }
 static int net_borrow(int guest, net_ref *r) { int e = net_borrow_raw(guest, r, 0); return e ? net_error(e) : 0; }
@@ -147,6 +160,675 @@ static int net_live(const net_ref *r) {
     dm_host_mutex_lock(&g_net_lock);
     int live = g_net[r->slot].used && g_net[r->slot].generation == r->generation;
     pthread_mutex_unlock(&g_net_lock); return live;
+}
+
+// ---------- Relay transport (DM_NETWORK=relay): switch-lan-play wire protocol + pseudo-room ----------
+// Wire: one UDP datagram to the relay server, byte0 type (0 keepalive, 1 IPv4 raw packet, 2 ping).
+// The server broadcasts unknown destinations and caches srcIP->endpoint (~30s); there are no server rooms,
+// so DM_ROOM hashes to 10.13.<hash>.0/24 and inbound sources outside that /24 are dropped here.
+// Guest UDP sockets are virtual (RX queue below, socketpair wakeup in the slot's native/peer fds);
+// LDN-port datagrams go to the handler hle_ldn.c registers. TCP stays loopback-native only.
+struct relay_rx {
+    relay_rx *next;
+    uint32_t src_n;
+    uint16_t src_port;   // host order
+    size_t len;
+    uint8_t data[];
+};
+static pthread_mutex_t g_relay_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_relay_sock = -1;
+static struct sockaddr_in g_relay_server;
+static uint32_t g_relay_vip_n, g_relay_bcast_n;   // network order; 0 until computed
+static uint64_t g_relay_last_try;
+static _Atomic(dm_relay_ldn_fn) g_relay_ldn_handler;
+static _Atomic int g_relay_drop_log;
+static int lw_send_data(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, const void *buf, size_t len);   // LANywhere core below
+static uint32_t relay_fnv(const char *s, uint32_t h) {
+    for (; s && *s; s++) { h ^= (uint8_t)*s; h *= 16777619u; }
+    return h;
+}
+static void relay_compute_vip(void) {   // caller holds g_relay_lock or accepts the benign race via dm_relay_vip's lock
+    if (g_relay_vip_n) return;
+    const char *room = getenv("DM_ROOM");
+    if (!room || !*room) room = "banana";
+    uint32_t h = relay_fnv(room, 2166136261u);
+    unsigned subnet = (unsigned)((h >> 16) ^ h) & 0xffu;
+    struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
+    uint32_t seed = relay_fnv(getenv("DM_USER"), h ^ (uint32_t)getpid() * 2654435761u ^
+                              (uint32_t)t.tv_sec * 40503u ^ (uint32_t)t.tv_nsec);
+    seed ^= seed >> 13; seed *= 0x5bd1e995u; seed ^= seed >> 15;
+    unsigned host = 2u + seed % 253u;   // 2..254
+    g_relay_vip_n = htonl(0x0a0d0000u | subnet << 8 | host);
+    g_relay_bcast_n = htonl(0x0a0d0000u | subnet << 8 | 0xffu);
+}
+static int lw_mode(void) { return g_net_mode == DM_NET_LANYWHERE; }   // no dm_net_mode(): supervisor/handler threads
+uint32_t dm_relay_vip(void) {
+    if (g_relay_vip_n) return g_relay_vip_n;
+    if (!dm_net_relay_enabled()) return 0;
+    if (lw_mode()) return 0;   // server-assigned in ROOM; 0 until joined (dm_relay_start waits briefly)
+    pthread_mutex_lock(&g_relay_lock); relay_compute_vip(); pthread_mutex_unlock(&g_relay_lock);
+    return g_relay_vip_n;
+}
+uint32_t dm_relay_mask(void) { return dm_relay_vip() ? htonl(lw_mode() ? 0xffff0000u : 0xffffff00u) : 0; }
+uint32_t dm_relay_broadcast(void) { return dm_relay_vip() ? g_relay_bcast_n : 0; }
+void dm_relay_set_ldn_handler(dm_relay_ldn_fn fn) {
+    atomic_store_explicit(&g_relay_ldn_handler, fn, memory_order_release);
+}
+static int relay_in_subnet(uint32_t addr_n) {
+    if (lw_mode()) return (ntohl(addr_n) & 0xffff0000u) == 0x0a0d0000u;   // 10.13.0.0/16 room network
+    return g_relay_vip_n && (addr_n & htonl(0xffffff00u)) == (g_relay_vip_n & htonl(0xffffff00u));
+}
+static uint16_t relay_checksum(const void *data, size_t len, uint32_t sum) {
+    const uint8_t *p = data;
+    while (len > 1) { sum += (uint32_t)p[0] << 8 | p[1]; p += 2; len -= 2; }
+    if (len) sum += (uint32_t)p[0] << 8;
+    while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+// Build [type=1][IPv4][UDP][payload] and send it to the relay. No dm_net_mode() call: the LDN
+// handler runs on the recv thread and calls this while startup may still hold the mode once.
+int dm_relay_send_udp(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, const void *buf, size_t len) {
+    if (g_net_mode == DM_NET_LANYWHERE) return lw_send_data(dst_n, dst_port, src_port, buf, len);
+    if (g_relay_sock < 0 || !g_relay_vip_n || len > 65478) return -1;
+    size_t total = 1 + 20 + 8 + len;
+    uint8_t *pkt = malloc(total);
+    if (!pkt) return -1;
+    memset(pkt, 0, 1 + 20 + 8);
+    pkt[0] = 1;
+    uint8_t *ip = pkt + 1, *udp = ip + 20;
+    ip[0] = 0x45;   // IPv4, ihl 5
+    uint16_t ip_len = htons((uint16_t)(20 + 8 + len));
+    memcpy(ip + 2, &ip_len, 2);
+    static _Atomic uint16_t ip_id;
+    uint16_t id = htons(atomic_fetch_add(&ip_id, 1));
+    memcpy(ip + 4, &id, 2);
+    ip[8] = 64; ip[9] = 17;   // TTL, UDP
+    memcpy(ip + 12, &g_relay_vip_n, 4);
+    memcpy(ip + 16, &dst_n, 4);
+    uint16_t c = htons(relay_checksum(ip, 20, 0));
+    memcpy(ip + 10, &c, 2);
+    uint16_t sp = htons(src_port), dp = htons(dst_port), ul = htons((uint16_t)(8 + len));
+    memcpy(udp, &sp, 2); memcpy(udp + 2, &dp, 2); memcpy(udp + 4, &ul, 2);
+    if (len) memcpy(udp + 8, buf, len);
+    uint32_t pseudo = 0;   // src, dst, zero+proto, UDP length (network-order words summed host-side)
+    const uint8_t *a = ip + 12;
+    for (int i = 0; i < 8; i += 2) pseudo += (uint32_t)a[i] << 8 | a[i + 1];
+    pseudo += 17 + (uint32_t)(8 + len);
+    uint16_t uc = relay_checksum(udp, 8 + len, pseudo);
+    if (!uc) uc = 0xffff;
+    uc = htons(uc); memcpy(udp + 6, &uc, 2);
+    ssize_t sent = send(g_relay_sock, pkt, total, MSG_DONTWAIT);
+    free(pkt);
+    return sent == (ssize_t)total ? 0 : -1;
+}
+// Enqueue one inbound datagram to matching guest UDP slot(s). Broadcast dst: every match; unicast: first.
+static void relay_deliver_guest(uint32_t src_n, uint16_t src_port, uint32_t dst_n, uint16_t dst_port,
+                                const uint8_t *buf, size_t len) {
+    int broadcast = dst_n == g_relay_bcast_n || dst_n == INADDR_BROADCAST;
+    dm_host_mutex_lock(&g_net_lock);
+    for (int i = 0; i < NET_SLOTS; i++) {
+        net_slot *s = &g_net[i];
+        if (!s->used || !s->relay || s->type != 2 || s->shutdown_rd || s->bound_port != dst_port) continue;
+        if (s->bound_addr && s->bound_addr != dst_n && s->bound_addr != g_relay_vip_n &&
+            (ntohl(s->bound_addr) >> 24) != 127) continue;
+        if (s->connection == NET_RELAY_PEER &&
+            (s->conn_addr != src_n || s->conn_port != htons(src_port))) continue;
+        relay_rx *node = malloc(sizeof *node + len);
+        if (!node) break;
+        node->next = NULL; node->src_n = src_n; node->src_port = src_port; node->len = len;
+        if (len) memcpy(node->data, buf, len);
+        if (s->rx_count >= 256 && s->rx_head) {   // drop oldest
+            relay_rx *old = s->rx_head; s->rx_head = old->next; free(old); s->rx_count--;
+            if (!s->rx_head) s->rx_tail = NULL;
+        }
+        int was_empty = s->rx_count == 0;
+        if (s->rx_tail) s->rx_tail->next = node; else s->rx_head = node;
+        s->rx_tail = node; s->rx_count++;
+        if (was_empty && s->peer >= 0) (void)send(s->peer, "", 1, MSG_DONTWAIT);   // one wakeup byte while queued
+        if (!broadcast) break;
+    }
+    pthread_mutex_unlock(&g_net_lock);
+}
+static void relay_queue_clear_locked(net_slot *s) {   // g_net_lock held
+    if (!s->relay) return;
+    while (s->rx_head) { relay_rx *n = s->rx_head; s->rx_head = n->next; free(n); }
+    s->rx_tail = NULL; s->rx_count = 0;
+    if (s->native >= 0) { char b[64]; while (recv(s->native, b, sizeof b, MSG_DONTWAIT) > 0) {} }
+}
+static uint16_t relay_alloc_port_locked(void) {   // g_net_lock held; ephemeral, unused by relay slots
+    static unsigned next = 49152;
+    for (int tries = 0; tries < 16384; tries++) {
+        uint16_t port = (uint16_t)(49152 + (next++ - 49152) % 16384);
+        int used = 0;
+        for (int i = 0; i < NET_SLOTS; i++)
+            if (g_net[i].used && g_net[i].relay && g_net[i].bound_port == port) { used = 1; break; }
+        if (!used) return port;
+    }
+    return 0;
+}
+static void relay_recv_packet(const uint8_t *pkt, size_t n) {
+    if (n < 1 || pkt[0] != 1) return;   // keepalive/ping need no answer
+    const uint8_t *ip = pkt + 1;
+    size_t ip_avail = n - 1;
+    if (ip_avail < 20 || (ip[0] >> 4) != 4) return;
+    size_t ihl = (ip[0] & 0xfu) * 4;
+    uint16_t total; memcpy(&total, ip + 2, 2); total = ntohs(total);
+    uint16_t frag; memcpy(&frag, ip + 6, 2); frag = ntohs(frag);
+    if (ihl < 20 || total < ihl + 8 || total > ip_avail || ip[9] != 17 || (frag & 0x3fffu)) return;
+    if (relay_checksum(ip, ihl, 0)) return;
+    uint32_t src_n, dst_n;
+    memcpy(&src_n, ip + 12, 4); memcpy(&dst_n, ip + 16, 4);
+    unsigned src_host = ntohl(src_n) & 0xffu;
+    if (src_n == g_relay_vip_n) {   // server excludes the sender, so this is another client with our vip
+        if (atomic_fetch_add(&g_relay_drop_log, 1) < 8)
+            fprintf(stderr, "relay: packet from our own vip (address collision in room? restart to re-roll)\n");
+        return;
+    }
+    if (!relay_in_subnet(src_n) || !src_host || src_host == 0xffu) {
+        if (atomic_fetch_add(&g_relay_drop_log, 1) < 8) {
+            char a[INET_ADDRSTRLEN]; struct in_addr ia = {.s_addr = src_n};
+            fprintf(stderr, "relay: drop packet from outside room %s\n",
+                    inet_ntop(AF_INET, &ia, a, sizeof a) ? a : "?");
+        }
+        return;
+    }
+    if (dst_n != g_relay_vip_n && dst_n != g_relay_bcast_n && dst_n != INADDR_BROADCAST) return;
+    const uint8_t *udp = ip + ihl;
+    uint16_t src_port, dst_port, ulen, ucheck;
+    memcpy(&src_port, udp, 2); memcpy(&dst_port, udp + 2, 2);
+    memcpy(&ulen, udp + 4, 2); memcpy(&ucheck, udp + 6, 2);
+    src_port = ntohs(src_port); dst_port = ntohs(dst_port); ulen = ntohs(ulen);
+    if (ulen < 8 || ihl + ulen > total) return;
+    if (ucheck) {
+        uint32_t pseudo = 0; const uint8_t *a = ip + 12;
+        for (int i = 0; i < 8; i += 2) pseudo += (uint32_t)a[i] << 8 | a[i + 1];
+        pseudo += 17 + ulen;
+        if (relay_checksum(udp, ulen, pseudo)) return;
+    }
+    const uint8_t *payload = udp + 8;
+    size_t plen = ulen - 8;
+    if (dst_port == 11452 || dst_port == 11453 || dst_port == 11454 || src_port == 11452) {
+        dm_relay_ldn_fn fn = atomic_load_explicit(&g_relay_ldn_handler, memory_order_acquire);
+        if (fn) fn(src_n, src_port, dst_port, payload, plen);
+        return;
+    }
+    relay_deliver_guest(src_n, src_port, dst_n, dst_port, payload, plen);
+}
+static void *relay_recv_thread(void *unused) {
+    (void)unused;
+    uint8_t *buf = malloc(65536);
+    if (!buf) return NULL;
+    for (;;) {
+        struct pollfd p = {.fd = g_relay_sock, .events = POLLIN};
+        int r = poll(&p, 1, 30000);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) continue;
+        for (int k = 0; k < 64; k++) {
+            ssize_t got = recv(g_relay_sock, buf, 65536, MSG_DONTWAIT);
+            if (got < 0) break;   // includes ICMP-refused on a connected UDP socket; keepalive re-registers
+            relay_recv_packet(buf, (size_t)got);
+        }
+    }
+}
+static void *relay_keepalive_thread(void *unused) {
+    (void)unused;
+    for (;;) {
+        uint8_t keepalive = 0;
+        (void)send(g_relay_sock, &keepalive, 1, MSG_DONTWAIT);
+        // A type-1 broadcast also registers vip->endpoint in the server cache, so unicast replies route back.
+        // Port 9 (discard): peers' guest demux drops it (no socket bound there in practice).
+        (void)dm_relay_send_udp(g_relay_bcast_n, 9, 9, "dm-relay", 8);
+        sleep(10);
+    }
+    return NULL;
+}
+// ---------- LANywhere transport (DM_NETWORK=lanywhere): augustocco/lanywhere room protocol ----------
+// Source of truth: github.com/augustocco/lanywhere docs/PROTOCOL.md + server/relay/server.js (read 2026-12-23).
+// TCP 11460 control: frame = u16le len(rest) | u8 type | body. CREATE 0x01 {u64le game, nick[32], u8 feat=1},
+// JOIN 0x02 {code[6], nick[32], u64le game, u8 feat=1}, LEAVE 0x03, RELAY 0x04 {u8 dest|0xFF, payload},
+// PING 0x05 (5s; server drops after 20s idle), RESUME 0x06 {u32le token, code[6]}, PUBLISH 0x07, FIND 0x08.
+// Server: ROOM 0x81 {code[6], u8 index, u32le ip, u32le token, u64le game, u8 n, n*{u8,u32le ip,nick[32]}},
+// MEMBER_JOINED 0x82, MEMBER_LEFT 0x83 {u8}, RELAY 0x84 {u8 src, payload}, ERROR 0x85 {u8 code, text},
+// PONG 0x86, GROUPS 0x87. IPs are host-order numerics written little-endian (10.13.x.x, /16, bcast .255.255).
+// UDP 11460 data: u32le magic 0x594E414C ("LANY") | u8 type | body. REGISTER 0x01/KEEPALIVE 0x03 {u32le token},
+// DATA 0x02 {u32le token, u32le dst_ip, u16le src_port, u16le dst_port, payload<=1472};
+// REGISTERED 0x81, DATA 0x82 {u32le src_ip, u16le src_port, u16le dst_port, payload}.
+// LDN control rides TCP RELAY as u8 LdnMsg (1 SCAN, 2 SCAN_RESP NetworkInfo 0x480, 3 CONNECT NodeInfo 0x40,
+// 4 SYNC NetworkInfo, 5 DISCONNECT) -- exactly hle_ldn.c's payloads, type+1 vs ldn_mitm LAN framing.
+// Seat grace: TCP drop without LEAVE keeps index/ip/token 60s; RESUME reclaims the same seat, so the LDN
+// node identity (vip, and the MAC derived from it in hle_ldn.c) survives reconnects. Open groups
+// (PUBLISH/FIND) are NOT implemented: private-room SCAN over RELAY is the discovery path here.
+enum { LW_MAX_MEMBERS = 8, LW_MAX_PAYLOAD = 1472, LW_TCP_MAX_FRAME = 4096 };
+static pthread_mutex_t g_lw_lock = PTHREAD_MUTEX_INITIALIZER;        // state below
+static pthread_mutex_t g_lw_tcp_send_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_lw_tcp = -1;                                            // control socket, -1 when down
+static int g_lw_started;
+static uint32_t g_lw_token;
+static char g_lw_code[7];                                            // room code once known ("" = create)
+static int g_lw_index = -1;
+static uint32_t g_lw_member_vip[LW_MAX_MEMBERS];                     // network order, 0 = empty seat
+static _Atomic int g_lw_registered;
+static uint64_t g_lw_last_wait;
+static void lw_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void lw_put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static void lw_put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static uint16_t lw_get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t lw_get32(const uint8_t *p) { uint32_t v = 0; for (int i = 3; i >= 0; i--) v = v << 8 | p[i]; return v; }
+static int lw_tcp_send_frame(uint8_t type, const void *body, size_t len) {
+    if (len + 1 > LW_TCP_MAX_FRAME) return -1;
+    uint8_t frame[3 + LW_TCP_MAX_FRAME];
+    lw_put16(frame, (uint16_t)(len + 1)); frame[2] = type;
+    if (len) memcpy(frame + 3, body, len);
+    size_t total = 3 + len, sent = 0;
+    pthread_mutex_lock(&g_lw_tcp_send_lock);
+    pthread_mutex_lock(&g_lw_lock); int fd = g_lw_tcp; pthread_mutex_unlock(&g_lw_lock);
+    int rc = -1;
+    uint64_t deadline = net_ms() + 2000;
+    while (fd >= 0 && sent < total) {
+        ssize_t w = send(fd, frame + sent, total - sent, MSG_DONTWAIT);
+        if (w > 0) { sent += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && net_ms() < deadline) {
+            struct pollfd p = {.fd = fd, .events = POLLOUT};
+            if (poll(&p, 1, 100) < 0 && errno != EINTR) break;
+            continue;
+        }
+        break;
+    }
+    if (sent == total) rc = 0;
+    pthread_mutex_unlock(&g_lw_tcp_send_lock);
+    return rc;
+}
+int dm_lanywhere_send_ldn(uint8_t ldn_msg, const void *data, size_t len, uint32_t dst_n) {
+    if (!lw_mode() || len + 2 > LW_TCP_MAX_FRAME) return -1;
+    uint8_t dest = 0xff;   // broadcast / unknown seat: all other members (server drops non-hosts' SYNC etc. in hle_ldn)
+    if (dst_n && dst_n != INADDR_BROADCAST && dst_n != g_relay_bcast_n) {
+        pthread_mutex_lock(&g_lw_lock);
+        for (int i = 0; i < LW_MAX_MEMBERS; i++)
+            if (g_lw_member_vip[i] == dst_n) { dest = (uint8_t)i; break; }
+        pthread_mutex_unlock(&g_lw_lock);
+    }
+    uint8_t body[2 + 0x480];
+    if (len > 0x480) return -1;
+    body[0] = dest; body[1] = ldn_msg;
+    if (len) memcpy(body + 2, data, len);
+    return lw_tcp_send_frame(0x04, body, len + 2);
+}
+static int lw_send_data(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, const void *buf, size_t len) {
+    pthread_mutex_lock(&g_lw_lock);
+    uint32_t token = g_lw_token; int udp = g_relay_sock;
+    pthread_mutex_unlock(&g_lw_lock);
+    if (udp < 0 || !token || !g_relay_vip_n) return -1;
+    if (len > LW_MAX_PAYLOAD) {
+        static _Atomic int logn;
+        if (atomic_fetch_add(&logn, 1) < 8)
+            fprintf(stderr, "lanywhere: guest UDP %zu bytes exceeds protocol max %d, dropped\n", len, LW_MAX_PAYLOAD);
+        return -1;
+    }
+    uint8_t pkt[17 + LW_MAX_PAYLOAD];
+    lw_put32(pkt, 0x594e414cu); pkt[4] = 0x02;
+    lw_put32(pkt + 5, token); lw_put32(pkt + 9, ntohl(dst_n));
+    lw_put16(pkt + 13, src_port); lw_put16(pkt + 15, dst_port);
+    if (len) memcpy(pkt + 17, buf, len);
+    ssize_t sent = send(udp, pkt, 17 + len, MSG_DONTWAIT);
+    return sent == (ssize_t)(17 + len) ? 0 : -1;
+}
+static void lw_udp_send_simple(uint8_t type) {   // REGISTER / KEEPALIVE
+    pthread_mutex_lock(&g_lw_lock);
+    uint32_t token = g_lw_token; int udp = g_relay_sock;
+    pthread_mutex_unlock(&g_lw_lock);
+    if (udp < 0 || !token) return;
+    uint8_t pkt[9]; lw_put32(pkt, 0x594e414cu); pkt[4] = type; lw_put32(pkt + 5, token);
+    (void)send(udp, pkt, sizeof pkt, MSG_DONTWAIT);
+}
+// Deliver an inbound LDN control message to hle_ldn.c by re-encoding it as an ldn_mitm LAN frame
+// (12-byte header: u32 magic, u8 type, u8 comp=0, u16 len, u16 dlen=0, u16 0; host/LE fields as ldn_encode).
+static void lw_deliver_ldn(uint32_t src_n, uint8_t ldn_msg, const uint8_t *data, size_t len) {
+    if (ldn_msg < 1 || ldn_msg > 5 || len > 1536) return;
+    uint16_t dst_port = ldn_msg == 2 ? 11453 : ldn_msg == 4 ? 11454 : 11452;
+    uint8_t frame[12 + 1536];
+    uint32_t magic = 0x11451400u; uint16_t blen = (uint16_t)len;
+    memcpy(frame, &magic, 4); frame[4] = (uint8_t)(ldn_msg - 1); frame[5] = 0;
+    memcpy(frame + 6, &blen, 2); memset(frame + 8, 0, 4);
+    if (len) memcpy(frame + 12, data, len);
+    dm_relay_ldn_fn fn = atomic_load_explicit(&g_relay_ldn_handler, memory_order_acquire);
+    if (fn) fn(src_n, 11452, dst_port, frame, 12 + len);
+}
+static void lw_on_room(const uint8_t *b, size_t n) {
+    if (n < 24) return;
+    char code[7]; memcpy(code, b, 6); code[6] = 0;
+    int index = b[6];
+    uint32_t vip_n = htonl(lw_get32(b + 7)), token = lw_get32(b + 11);
+    unsigned count = b[23];
+    pthread_mutex_lock(&g_lw_lock);
+    int resumed = g_lw_token == token && g_relay_vip_n == vip_n && g_lw_index == index;
+    memcpy(g_lw_code, code, 7); g_lw_index = index; g_lw_token = token;
+    memset(g_lw_member_vip, 0, sizeof g_lw_member_vip);
+    size_t off = 24;
+    for (unsigned i = 0; i < count && off + 37 <= n; i++, off += 37) {
+        int mi = b[off];
+        if (mi < LW_MAX_MEMBERS) g_lw_member_vip[mi] = htonl(lw_get32(b + off + 1));
+    }
+    if (index < LW_MAX_MEMBERS) g_lw_member_vip[index] = vip_n;
+    pthread_mutex_unlock(&g_lw_lock);
+    g_relay_vip_n = vip_n;
+    g_relay_bcast_n = htonl(0x0a0dffffu);
+    atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
+    lw_udp_send_simple(0x01);   // REGISTER now; supervisor repeats until REGISTERED
+    char vip[INET_ADDRSTRLEN]; struct in_addr a = {.s_addr = vip_n};
+    fprintf(stderr, "lanywhere: %s room %s seat %d vip %s/16 members %u\n",
+            resumed ? "resumed" : "joined", code, index,
+            inet_ntop(AF_INET, &a, vip, sizeof vip) ? vip : "?", count);
+}
+static void lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
+    switch (type) {
+    case 0x81: lw_on_room(b, n); break;
+    case 0x82:   // MEMBER_JOINED {u8 index, u32le ip, nick[32]}
+        if (n >= 37 && b[0] < LW_MAX_MEMBERS) {
+            pthread_mutex_lock(&g_lw_lock);
+            g_lw_member_vip[b[0]] = htonl(lw_get32(b + 1));
+            pthread_mutex_unlock(&g_lw_lock);
+            fprintf(stderr, "lanywhere: member joined seat %u nick %.32s\n", b[0], b + 5);
+        }
+        break;
+    case 0x83: {   // MEMBER_LEFT {u8 index}: also drop its LDN node on the AP side
+        if (n >= 1 && b[0] < LW_MAX_MEMBERS) {
+            pthread_mutex_lock(&g_lw_lock);
+            uint32_t vip_n = g_lw_member_vip[b[0]]; g_lw_member_vip[b[0]] = 0;
+            pthread_mutex_unlock(&g_lw_lock);
+            fprintf(stderr, "lanywhere: member left seat %u\n", b[0]);
+            if (vip_n && vip_n != g_relay_vip_n) lw_deliver_ldn(vip_n, 5, NULL, 0);
+        }
+        break;
+    }
+    case 0x84: {   // RELAY {u8 src index, u8 LdnMsg, payload}
+        if (n < 2 || b[0] >= LW_MAX_MEMBERS) break;
+        pthread_mutex_lock(&g_lw_lock);
+        uint32_t src_n = g_lw_member_vip[b[0]];
+        pthread_mutex_unlock(&g_lw_lock);
+        if (src_n && src_n != g_relay_vip_n) lw_deliver_ldn(src_n, b[1], b + 2, n - 2);
+        break;
+    }
+    case 0x85: {   // ERROR {u8 code, text}
+        int code = n ? b[0] : 0;
+        fprintf(stderr, "lanywhere: server error %d %.*s\n", code, (int)(n > 1 ? n - 1 : 0), b + 1);
+        if (code == 5) {   // RESUME seat gone: next reconnect is a fresh JOIN/CREATE (new vip possible)
+            pthread_mutex_lock(&g_lw_lock); g_lw_token = 0; pthread_mutex_unlock(&g_lw_lock);
+        }
+        break;
+    }
+    case 0x86: break;   // PONG
+    case 0x87: fprintf(stderr, "lanywhere: GROUPS reply (%u open groups) ignored, private-room mode\n", n ? b[0] : 0); break;
+    default: fprintf(stderr, "lanywhere: unknown TCP frame 0x%02x len %zu\n", type, n); break;
+    }
+}
+static void lw_on_udp(const uint8_t *pkt, size_t n) {
+    if (n < 5 || lw_get32(pkt) != 0x594e414cu) return;
+    if (pkt[4] == 0x81) {   // REGISTERED
+        if (!atomic_exchange_explicit(&g_lw_registered, 1, memory_order_acq_rel))
+            fprintf(stderr, "lanywhere: UDP registered\n");
+        return;
+    }
+    if (pkt[4] != 0x82 || n < 13) return;   // DATA {u32le src_ip, u16le src_port, u16le dst_port, payload}
+    uint32_t src_n = htonl(lw_get32(pkt + 5));
+    uint16_t src_port = lw_get16(pkt + 9), dst_port = lw_get16(pkt + 11);
+    if (!relay_in_subnet(src_n) || src_n == g_relay_vip_n || !g_relay_vip_n) return;
+    const uint8_t *payload = pkt + 13; size_t plen = n - 13;
+    if (dst_port == 11452 || dst_port == 11453 || dst_port == 11454 || src_port == 11452) {
+        dm_relay_ldn_fn fn = atomic_load_explicit(&g_relay_ldn_handler, memory_order_acquire);
+        if (fn) fn(src_n, src_port, dst_port, payload, plen);
+        return;
+    }
+    // Server does not carry the original dst: unicast and broadcast both arrive addressed to us.
+    relay_deliver_guest(src_n, src_port, g_relay_vip_n, dst_port, payload, plen);
+}
+static void lw_nick(char out[32]) {
+    const char *nick = getenv("DM_LANYWHERE_NICK");
+    if (!nick || !*nick) nick = getenv("DM_USER");
+    if (!nick || !*nick || (nick[0] >= '0' && nick[0] <= '9' && !nick[1])) nick = "Banana";
+    memset(out, 0, 32); snprintf(out, 32, "%s", nick);
+}
+static int lw_join_code(char out[7]) {   // 1 = DM_ROOM is a valid 6-char code to JOIN, 0 = CREATE
+    const char *room = getenv("DM_ROOM");
+    if (!room || !*room || !strcmp(room, "create") || !strcmp(room, "CREATE")) return 0;
+    if (strlen(room) != 6) {
+        fprintf(stderr, "lanywhere: DM_ROOM \"%s\" is not a 6-letter code, creating a room instead\n", room);
+        return 0;
+    }
+    for (int i = 0; i < 6; i++) {
+        char c = room[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (!((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '9'))) return 0;
+        out[i] = c;
+    }
+    out[6] = 0;
+    return 1;
+}
+static void lw_send_hello(void) {   // RESUME if we hold a seat, else JOIN DM_ROOM code, else CREATE
+    char nick[32]; lw_nick(nick);
+    const char *gid = getenv("DM_LANYWHERE_GAME_ID");
+    uint64_t game = gid ? strtoull(gid, NULL, 0) : 0;
+    pthread_mutex_lock(&g_lw_lock);
+    uint32_t token = g_lw_token; char code[7]; memcpy(code, g_lw_code, 7);
+    pthread_mutex_unlock(&g_lw_lock);
+    if (token && code[0]) {
+        uint8_t body[10]; lw_put32(body, token); memcpy(body + 4, code, 6);
+        fprintf(stderr, "lanywhere: RESUME room %s\n", code);
+        (void)lw_tcp_send_frame(0x06, body, sizeof body);
+        return;
+    }
+    char join[7];
+    if (lw_join_code(join)) {
+        uint8_t body[47]; memcpy(body, join, 6); memcpy(body + 6, nick, 32);
+        lw_put64(body + 38, game); body[46] = 1;   // features bit0: 10.13.0.0/16 network
+        fprintf(stderr, "lanywhere: JOIN room %s as %.32s\n", join, nick);
+        (void)lw_tcp_send_frame(0x02, body, sizeof body);
+    } else {
+        uint8_t body[41]; lw_put64(body, game); memcpy(body + 8, nick, 32); body[40] = 1;
+        fprintf(stderr, "lanywhere: CREATE room as %.32s (share the logged code)\n", nick);
+        (void)lw_tcp_send_frame(0x01, body, sizeof body);
+    }
+}
+static int lw_connect_tcp(const struct sockaddr_in *server) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    (void)fcntl(fd, F_SETFL, O_NONBLOCK);
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (connect(fd, (const struct sockaddr *)server, sizeof *server) < 0 && errno != EINPROGRESS) { close(fd); return -1; }
+    struct pollfd p = {.fd = fd, .events = POLLOUT};
+    int err = 0; socklen_t elen = sizeof err;
+    if (poll(&p, 1, 5000) <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) || err) { close(fd); return -1; }
+    return fd;
+}
+// Supervisor: owns TCP+UDP sockets, PING/KEEPALIVE timers, reconnect with backoff. RESUME is retried
+// every 2s inside the server's 60s seat grace (protocol guidance: 55s), then a fresh JOIN/CREATE.
+static void *lw_supervisor_thread(void *unused) {
+    (void)unused;
+    char server_name[256];
+    const char *env = getenv("DM_LANYWHERE_SERVER");
+    snprintf(server_name, sizeof server_name, "%s", env && *env ? env : "129.38.114.182:11460");
+    char *colon = strrchr(server_name, ':');
+    const char *port = "11460";
+    if (colon && colon[1]) { *colon = 0; port = colon + 1; }
+    unsigned backoff_ms = 1000;
+    uint64_t resume_deadline = 0;
+    for (;;) {
+        struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *res = NULL;
+        if (getaddrinfo(server_name, port, &hints, &res) || !res) {
+            fprintf(stderr, "lanywhere: cannot resolve %s:%s, retry in %ums\n", server_name, port, backoff_ms);
+            if (res) freeaddrinfo(res);
+            poll(NULL, 0, (int)backoff_ms);
+            backoff_ms = backoff_ms < 30000 ? backoff_ms * 2 : 30000;
+            continue;
+        }
+        struct sockaddr_in server = *(struct sockaddr_in *)res->ai_addr;
+        freeaddrinfo(res);
+        int udp = socket(AF_INET, SOCK_DGRAM, 0);
+        int one = 1;
+        if (udp < 0 || fcntl(udp, F_SETFL, O_NONBLOCK) < 0 || fcntl(udp, F_SETFD, FD_CLOEXEC) < 0 ||
+            setsockopt(udp, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0 ||
+            connect(udp, (struct sockaddr *)&server, sizeof server) < 0) {
+            fprintf(stderr, "lanywhere: UDP socket failed (errno %d), retry in %ums\n", errno, backoff_ms);
+            if (udp >= 0) close(udp);
+            poll(NULL, 0, (int)backoff_ms);
+            backoff_ms = backoff_ms < 30000 ? backoff_ms * 2 : 30000;
+            continue;
+        }
+        int tcp = lw_connect_tcp(&server);
+        if (tcp < 0) {
+            fprintf(stderr, "lanywhere: TCP connect %s:%s failed, retry in %ums\n", server_name, port, backoff_ms);
+            close(udp);
+            poll(NULL, 0, (int)backoff_ms);
+            backoff_ms = backoff_ms < 30000 ? backoff_ms * 2 : 30000;
+            continue;
+        }
+        pthread_mutex_lock(&g_lw_lock);
+        g_lw_tcp = tcp; g_relay_sock = udp; g_relay_server = server;
+        pthread_mutex_unlock(&g_lw_lock);
+        atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
+        lw_send_hello();
+        uint8_t buf[8192]; size_t have = 0;
+        uint64_t last_ping = net_ms(), last_udp = 0;
+        int alive = 1;
+        while (alive) {
+            struct pollfd pfds[2] = {{.fd = tcp, .events = POLLIN}, {.fd = udp, .events = POLLIN}};
+            int r = poll(pfds, 2, 250);
+            uint64_t now = net_ms();
+            if (now - last_ping >= 5000) { last_ping = now; if (lw_tcp_send_frame(0x05, NULL, 0)) alive = 0; }
+            if (now - last_udp >= (atomic_load_explicit(&g_lw_registered, memory_order_acquire) ? 5000u : 1000u)) {
+                last_udp = now;
+                lw_udp_send_simple(atomic_load_explicit(&g_lw_registered, memory_order_acquire) ? 0x03 : 0x01);
+            }
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (pfds[1].revents & POLLIN) {
+                uint8_t pkt[2048];
+                for (int k = 0; k < 64; k++) {
+                    ssize_t got = recv(udp, pkt, sizeof pkt, MSG_DONTWAIT);
+                    if (got < 0) break;
+                    lw_on_udp(pkt, (size_t)got);
+                }
+            }
+            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t got = recv(tcp, buf + have, sizeof buf - have, MSG_DONTWAIT);
+                if (got == 0 || (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
+                if (got > 0) {
+                    have += (size_t)got;
+                    size_t off = 0;
+                    while (have - off >= 3) {
+                        unsigned flen = lw_get16(buf + off);   // bytes after the length field
+                        if (flen < 1 || flen > LW_TCP_MAX_FRAME) { alive = 0; break; }
+                        if (have - off < 2 + flen) break;
+                        lw_on_tcp_frame(buf[off + 2], buf + off + 3, flen - 1);
+                        backoff_ms = 1000; resume_deadline = 0;   // server is talking: reset backoff
+                        off += 2 + flen;
+                    }
+                    memmove(buf, buf + off, have - off); have -= off;
+                    if (have == sizeof buf) break;   // unparseable stream
+                }
+            }
+        }
+        pthread_mutex_lock(&g_lw_lock);
+        if (g_lw_tcp == tcp) g_lw_tcp = -1;
+        if (g_relay_sock == udp) g_relay_sock = -1;
+        uint32_t token = g_lw_token;
+        pthread_mutex_unlock(&g_lw_lock);
+        close(tcp); close(udp);
+        atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
+        uint64_t now = net_ms();
+        unsigned wait_ms;
+        if (token) {   // seat held 60s server-side: RESUME every 2s for 55s, then fresh hello
+            if (!resume_deadline) resume_deadline = now + 55000;
+            if (now < resume_deadline) wait_ms = 2000;
+            else {
+                fprintf(stderr, "lanywhere: resume window expired, fresh JOIN/CREATE next\n");
+                pthread_mutex_lock(&g_lw_lock); g_lw_token = 0; pthread_mutex_unlock(&g_lw_lock);
+                resume_deadline = 0; wait_ms = 2000;
+            }
+        } else {
+            wait_ms = backoff_ms;
+            backoff_ms = backoff_ms < 30000 ? backoff_ms * 2 : 30000;
+        }
+        fprintf(stderr, "lanywhere: control connection lost, reconnect in %ums%s\n", wait_ms, token ? " (RESUME)" : "");
+        poll(NULL, 0, (int)wait_ms);
+    }
+    return NULL;
+}
+static int lw_start_internal(void) {
+    pthread_mutex_lock(&g_lw_lock);
+    if (g_lw_started) { pthread_mutex_unlock(&g_lw_lock); return g_relay_vip_n ? 0 : -1; }
+    g_lw_started = 1;
+    pthread_mutex_unlock(&g_lw_lock);
+    pthread_t th;
+    if (pthread_create(&th, NULL, lw_supervisor_thread, NULL)) return -1;
+    pthread_detach(th);
+    return 0;
+}
+
+static int relay_start_internal(void) {   // no mode check (see dm_relay_send_udp note)
+    if (g_net_mode == DM_NET_LANYWHERE) return lw_start_internal();
+    pthread_mutex_lock(&g_relay_lock);
+    relay_compute_vip();
+    if (g_relay_sock >= 0) { pthread_mutex_unlock(&g_relay_lock); return 0; }
+    uint64_t now = net_ms();
+    if (g_relay_last_try && now - g_relay_last_try < 3000) { pthread_mutex_unlock(&g_relay_lock); return -1; }
+    g_relay_last_try = now;
+    char server[256];
+    const char *env = getenv("DM_RELAY_SERVER");
+    snprintf(server, sizeof server, "%s", env && *env ? env : "switch.lan-play.com:11451");
+    char *colon = strrchr(server, ':');
+    const char *port = "11451";
+    if (colon && colon[1]) { *colon = 0; port = colon + 1; }
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_DGRAM}, *res = NULL;
+    int gai = getaddrinfo(server, port, &hints, &res);
+    if (gai || !res) {
+        fprintf(stderr, "relay: cannot resolve %s:%s (%s)\n", server, port, gai_strerror(gai));
+        if (res) freeaddrinfo(res);
+        pthread_mutex_unlock(&g_relay_lock);
+        return -1;
+    }
+    g_relay_server = *(struct sockaddr_in *)res->ai_addr;
+    freeaddrinfo(res);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int one = 1;
+    if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0 ||
+        connect(fd, (struct sockaddr *)&g_relay_server, sizeof g_relay_server) < 0) {
+        fprintf(stderr, "relay: socket/connect to %s:%s failed (errno %d)\n", server, port, errno);
+        if (fd >= 0) close(fd);
+        pthread_mutex_unlock(&g_relay_lock);
+        return -1;
+    }
+    g_relay_sock = fd;
+    pthread_t th;
+    int ok = pthread_create(&th, NULL, relay_recv_thread, NULL) == 0;
+    if (ok) pthread_detach(th);
+    int ok2 = pthread_create(&th, NULL, relay_keepalive_thread, NULL) == 0;
+    if (ok2) pthread_detach(th);
+    char vip[INET_ADDRSTRLEN], srv[INET_ADDRSTRLEN];
+    struct in_addr a = {.s_addr = g_relay_vip_n}, b = {.s_addr = g_relay_server.sin_addr.s_addr};
+    fprintf(stderr, "relay: vip %s/24 via %s:%s (%s:%u) threads %d/%d\n",
+            inet_ntop(AF_INET, &a, vip, sizeof vip) ? vip : "?", server, port,
+            inet_ntop(AF_INET, &b, srv, sizeof srv) ? srv : "?", (unsigned)ntohs(g_relay_server.sin_port), ok, ok2);
+    pthread_mutex_unlock(&g_relay_lock);
+    return ok && ok2 ? 0 : -1;
+}
+int dm_relay_start(void) {
+    if (!dm_net_relay_enabled()) return -1;
+    int rc = relay_start_internal();
+    if (lw_mode() && !g_relay_vip_n) {
+        // vip is server-assigned: wait briefly for ROOM so ipconfig/LDN see the real address.
+        // Throttled to once per 30s so socket creation does not stall repeatedly while the server is down.
+        uint64_t now = net_ms();
+        pthread_mutex_lock(&g_lw_lock);
+        int wait = !g_lw_last_wait || now - g_lw_last_wait >= 30000;
+        if (wait) g_lw_last_wait = now;
+        pthread_mutex_unlock(&g_lw_lock);
+        if (wait) for (int i = 0; i < 160 && !g_relay_vip_n; i++) poll(NULL, 0, 50);   // up to 8s
+    }
+    return g_relay_vip_n ? 0 : rc;
 }
 
 // ---------- LAN interface and on-link admission helpers (used when dm_net_lan_isolated() holds) ----------
@@ -172,11 +854,16 @@ static int net_lan_address(const struct ifaddrs *p) {
 static unsigned net_local_interface(uint32_t addr, int directed) {
     if (!addr) return 0;
     if (net_loopback(addr)) return directed ? 0 : net_lo0();
+    if (dm_net_relay_enabled())   // virtual interface sentinel 1; real interface addresses are not guest-bindable
+        return (!directed && addr == dm_relay_vip()) || (directed && addr == dm_relay_broadcast()) ? 1 : 0;
     struct ifaddrs *list = NULL;
     if (getifaddrs(&list)) return 0;
     unsigned index = 0;
     for (const struct ifaddrs *p = list; p && !index; p = p->ifa_next) {
-        if (!net_lan_address(p)) continue;
+        // Internet mode may bind the VPN address the game was given; directed broadcasts stay LAN-only.
+        int eligible = net_lan_address(p) || (!directed && dm_net_internet_enabled() && p->ifa_addr &&
+            p->ifa_addr->sa_family == AF_INET && (p->ifa_flags & IFF_UP) && !(p->ifa_flags & IFF_LOOPBACK));
+        if (!eligible) continue;
         uint32_t ip = ((const struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr;
         if (directed) {
             if (!p->ifa_netmask || p->ifa_netmask->sa_family != AF_INET) continue;
@@ -217,15 +904,70 @@ static unsigned net_peer_interface_scan(uint32_t addr) {
     freeifaddrs(list);
     return is_self ? 0 : best;
 }
+// DM_NETWORK=internet: typed DM_LAN_PEERS are the only off-subnet destinations admitted. Parsed once from the
+// environment (the launcher copies its saved field there before launch, as in LAN mode).
+static uint32_t g_manual_peers[DM_NET_LAN_PEER_CAP];
+static size_t g_nmanual_peers;
+static pthread_once_t g_manual_once = PTHREAD_ONCE_INIT;
+static void net_parse_manual_peers(void) {
+    const char *s = getenv("DM_LAN_PEERS");
+    if (!s) return;
+    char buf[256]; snprintf(buf, sizeof buf, "%s", s);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",; \t", &save); tok && g_nmanual_peers < DM_NET_LAN_PEER_CAP;
+         tok = strtok_r(NULL, ",; \t", &save)) {
+        struct in_addr a;
+        if (inet_pton(AF_INET, tok, &a) != 1) continue;
+        uint32_t host = ntohl(a.s_addr);
+        if (!host || (host >> 24) == 127 || (host >> 28) == 0xe || a.s_addr == INADDR_BROADCAST) continue;
+        int seen = 0;
+        for (size_t i = 0; i < g_nmanual_peers; i++) if (g_manual_peers[i] == a.s_addr) seen = 1;
+        if (!seen) g_manual_peers[g_nmanual_peers++] = a.s_addr;
+    }
+}
+static int net_manual_peer(uint32_t addr) {
+    if (!dm_net_internet_enabled()) return 0;
+    pthread_once(&g_manual_once, net_parse_manual_peers);
+    for (size_t i = 0; i < g_nmanual_peers; i++) if (g_manual_peers[i] == addr) return 1;
+    return 0;
+}
+// Egress interface toward a routable peer: a UDP connect sends nothing and leaves the route's source address
+// on the socket; that source's interface (Wi-Fi, Ethernet, or a VPN utun) is the scope admission checks use.
+static unsigned net_route_interface(uint32_t addr) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 0;
+    struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(11452)}, me = {0};
+    to.sin_addr.s_addr = addr;
+    socklen_t n = sizeof me; uint32_t source = 0;
+    if (!connect(s, (struct sockaddr *)&to, sizeof to) && !getsockname(s, (struct sockaddr *)&me, &n) &&
+        me.sin_family == AF_INET) source = me.sin_addr.s_addr;
+    close(s);
+    if (!source) return 0;
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list)) return 0;
+    unsigned index = 0;
+    for (const struct ifaddrs *p = list; p && !index; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !(p->ifa_flags & IFF_UP)) continue;
+        if (((const struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr == source && source != addr)
+            index = if_nametoindex(p->ifa_name);
+    }
+    freeifaddrs(list);
+    return index;
+}
 // The interface traffic with addr uses in LAN mode: lo0 for loopback, otherwise the registered discovery hook's snapshot (or getifaddrs fallback).
 // 0 when addr is no direct LAN peer (off-subnet, own LAN address, broadcast, multicast).
 static unsigned net_peer_interface(uint32_t addr) {
     if (net_loopback(addr)) return net_lo0();
+    if (dm_net_relay_enabled()) {
+        unsigned host = ntohl(addr) & 0xffu;
+        return relay_in_subnet(addr) && addr != dm_relay_vip() && host && host != 0xffu ? 1 : 0;
+    }
+    if (net_manual_peer(addr)) return net_route_interface(addr);
     const dm_lan_hooks_t *h = net_lan_hooks();
     if (h && h->peer_interface) return h->peer_interface(addr);
     return net_peer_interface_scan(addr);
 }
 static size_t net_peer_addresses(uint32_t *out, size_t capacity) {
+    if (dm_net_relay_enabled()) return 0;   // no discovery roster; relay broadcast reaches the room
     const dm_lan_hooks_t *h = net_lan_hooks();
     return h && h->peer_addresses ? h->peer_addresses(out, capacity) : 0;
 }
@@ -249,7 +991,8 @@ unsigned dm_net_lan_peer_interface(uint32_t network_order_addr) { return net_pee
 size_t dm_net_lan_peer_addresses(uint32_t *out, size_t capacity) { return net_peer_addresses(out, capacity); }
 static int net_set_scope(int fd, net_slot *s, unsigned index) {
     if (s->scope == index) return 0;
-    if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0) return errno;
+    // Internet mode records the scope for admission checks but lets routing choose egress (VPN tunnel).
+    if (!dm_net_internet_enabled() && !dm_net_relay_enabled() && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0) return errno;
     s->scope = index;
     return 0;
 }
@@ -267,8 +1010,8 @@ static int net_register_slot(int fd, net_slot s) {
     int one = 1, lan = dm_net_lan_isolated();
     if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0 ||
-        (lan && s.type != NET_EVENT && setsockopt(fd, IPPROTO_IP, IP_TTL, &one, sizeof one) < 0) ||
-        (lan && s.type == 2 && setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &one, sizeof one) < 0)) {
+        (lan && !dm_net_internet_enabled() && !dm_net_relay_enabled() && s.type != NET_EVENT && setsockopt(fd, IPPROTO_IP, IP_TTL, &one, sizeof one) < 0) ||
+        (lan && !dm_net_relay_enabled() && s.type == 2 && setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &one, sizeof one) < 0)) {
         int e = errno; close(fd); return net_error(net_errno(e));
     }
     dm_host_mutex_lock(&g_net_lock);
@@ -338,6 +1081,21 @@ int dm_net_socket(int family, int type, int protocol) {
     if (flags & ~(unsigned)(NX_SOCK_NONBLOCK | NX_SOCK_CLOEXEC)) return net_error(22);
     if (base != 1 && base != 2) return net_error(94);   // ESOCKTNOSUPPORT: SOCK_STREAM and SOCK_DGRAM only
     if (protocol && protocol != (base == 1 ? 6 : 17)) return net_error(93);
+    if (dm_net_relay_enabled()) {
+        (void)dm_relay_start();
+        if (base == 2) {   // virtual UDP: wakeup socketpair + RX queue, datagrams ride the relay
+            int pair[2], one = 1;
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) return net_error(net_errno(errno));
+            if (fcntl(pair[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(pair[1], F_SETFD, FD_CLOEXEC) < 0 ||
+                setsockopt(pair[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0) {
+                int e = errno; close(pair[0]); close(pair[1]); return net_error(net_errno(e));
+            }
+            int guest = net_register_slot(pair[0], (net_slot){.type = 2, .nonblock = !!(flags & NX_SOCK_NONBLOCK),
+                .peer = pair[1], .ttl = 64, .relay = 1});
+            if (guest < 0) close(pair[1]);
+            return guest;
+        }
+    }
     int fd = socket(AF_INET, base == 1 ? SOCK_STREAM : SOCK_DGRAM, protocol), err = errno;
     return fd < 0 ? net_error(net_errno(err)) : net_register(fd, base, !!(flags & NX_SOCK_NONBLOCK));
 }
@@ -346,6 +1104,7 @@ int dm_net_close(int guest) {
     int slot = guest - DM_NET_FD_BASE;
     dm_host_mutex_lock(&g_net_lock);
     if (!g_net[slot].used) { pthread_mutex_unlock(&g_net_lock); return net_error(9); }
+    relay_queue_clear_locked(&g_net[slot]);
     int fd = g_net[slot].native, peer = g_net[slot].peer; g_net[slot].used = 0;
     pthread_mutex_unlock(&g_net_lock);
     if (peer >= 0) close(peer);   // an event descriptor's write end
@@ -358,6 +1117,7 @@ int dm_net_close(int guest) {
 int dm_net_dup_native(int guest, uint64_t *generation) {
     net_ref r;
     if (net_borrow_raw(guest, &r, 0)) return -1;
+    if (r.relay) { close(r.fd); return -1; }   // no native descriptor behind a virtual UDP socket
     if (generation) *generation = r.generation;
     return r.fd;
 }
@@ -369,14 +1129,50 @@ int dm_net_close_generation(int guest, uint64_t generation) {
         pthread_mutex_unlock(&g_net_lock);
         return -1;
     }
-    int fd = g_net[slot].native; g_net[slot].used = 0;   // checked and released under one lock: a Close and reuse on another thread cannot come between
+    relay_queue_clear_locked(&g_net[slot]);
+    int fd = g_net[slot].native, peer = g_net[slot].peer; g_net[slot].used = 0;   // checked and released under one lock: a Close and reuse on another thread cannot come between
     pthread_mutex_unlock(&g_net_lock);
+    if (peer >= 0) close(peer);
     shutdown(fd, SHUT_RDWR);
     return close(fd) < 0 ? -1 : 0;
 }
 int dm_net_bind(int guest, const void *addr, unsigned len) {
     struct sockaddr_in a; if (net_addr_in(addr, len, &a)) return -1;
     net_ref r; if (net_borrow(guest, &r)) return -1;
+    if (r.relay) {
+        uint32_t vip = dm_relay_vip();
+        if (a.sin_addr.s_addr && a.sin_addr.s_addr != vip && !net_loopback(a.sin_addr.s_addr)) { close(r.fd); return net_error(99); }
+        net_slot *s = net_lock_slot(&r);
+        if (!s) { close(r.fd); return -1; }
+        int err = 0;
+        uint16_t port = ntohs(a.sin_port);
+        if (s->bound_port) err = 22;
+        if (!err && port) {
+            for (int i = 0; i < NET_SLOTS; i++) {
+                net_slot *o = &g_net[i];
+                if (o != s && o->used && o->relay && o->bound_port == port && !(s->reuse && o->reuse) &&
+                    (!o->bound_addr || !a.sin_addr.s_addr || o->bound_addr == a.sin_addr.s_addr)) { err = 98; break; }
+            }
+        }
+        if (!err && !port && !(port = relay_alloc_port_locked())) err = 98;
+        if (!err) { s->bound_addr = a.sin_addr.s_addr; s->bound_port = port; }
+        pthread_mutex_unlock(&g_net_lock);
+        close(r.fd);
+        return err ? net_error(err) : 0;
+    }
+    if (dm_net_relay_enabled() && r.type == 1 && a.sin_addr.s_addr && !net_loopback(a.sin_addr.s_addr)) {
+        // TCP is loopback-native only in relay mode; binding the vip means any (name still reports the vip)
+        if (a.sin_addr.s_addr != dm_relay_vip()) { close(r.fd); return net_error(99); }
+        struct sockaddr_in any = a; any.sin_addr.s_addr = INADDR_ANY;
+        int result = bind(r.fd, (struct sockaddr *)&any, sizeof any), err = errno;
+        if (!result) {
+            net_slot *s = net_lock_slot(&r);
+            if (s) { s->bound_addr = a.sin_addr.s_addr; pthread_mutex_unlock(&g_net_lock); }
+            else result = -1;
+        }
+        close(r.fd);
+        return result < 0 && err ? net_error(net_errno(err)) : result;
+    }
     if (!dm_net_lan_isolated()) {
         int result = bind(r.fd, (struct sockaddr *)&a, sizeof a), err = errno; close(r.fd);
         return net_host_result(result, err);
@@ -445,6 +1241,45 @@ static int net_connect_lan_locked(int fd, net_slot *s, const struct sockaddr_in 
 int dm_net_connect(int guest, const void *addr, unsigned len) {
     struct sockaddr_in a; if (net_addr_in(addr, len, &a)) return -1;
     net_ref r; if (net_borrow(guest, &r)) return -1;
+    if (r.relay) {
+        uint32_t dst = a.sin_addr.s_addr;
+        int broadcast = dst == INADDR_BROADCAST || dst == dm_relay_broadcast();
+        if (!dst) { close(r.fd); return net_error(22); }
+        if (!broadcast && !net_loopback(dst) && !relay_in_subnet(dst)) { close(r.fd); return net_error(101); }
+        net_slot *s = net_lock_slot(&r);
+        if (!s) { close(r.fd); return -1; }
+        int err = 0;
+        if (!s->bound_port && !(s->bound_port = relay_alloc_port_locked())) err = 98;
+        if (!err) {
+            s->connection = broadcast ? NET_BROADCAST_PEER : NET_RELAY_PEER;
+            s->conn_addr = dst; s->conn_port = a.sin_port;
+        }
+        pthread_mutex_unlock(&g_net_lock);
+        close(r.fd);
+        return err ? net_error(err) : 0;
+    }
+    if (dm_net_relay_enabled() && r.type == 1) {
+        if (!net_loopback(a.sin_addr.s_addr)) { close(r.fd); return net_error(101); }   // no TCP over the relay
+        uint64_t start = net_ms();
+        int result = connect(r.fd, (struct sockaddr *)&a, sizeof a), err = errno;
+        if (result < 0 && err == EINPROGRESS && !r.nonblock) {
+            int w = net_wait(&r, POLLOUT, r.send_ms, start);
+            if (w) result = net_error(w);
+            else {
+                socklen_t n = sizeof err; if (getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &err, &n) < 0) err = errno;
+                result = err ? net_error(net_errno(err)) : 0;
+            }
+        } else result = net_host_result(result, err);
+        if (!result) {
+            net_slot *s = net_lock_slot(&r);
+            if (s) {
+                s->connection = NET_NATIVE_PEER; s->conn_addr = a.sin_addr.s_addr;
+                s->conn_port = a.sin_port; s->scope = net_lo0();
+                pthread_mutex_unlock(&g_net_lock);
+            }
+        }
+        close(r.fd); return result;
+    }
     if (!dm_net_lan_isolated()) {
         uint64_t start = net_ms(); int result = connect(r.fd, (struct sockaddr *)&a, sizeof a), err = errno;
         if (result < 0 && err == EINPROGRESS && !r.nonblock) {   // a blocking connect: wait for the handshake, then report its own result
@@ -548,7 +1383,7 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
         int fd = accept(r.fd, (struct sockaddr *)&a, &n), err = errno;
         if (fd >= 0) {
             unsigned index = n == sizeof a && a.sin_family == AF_INET ? net_inbound_interface(fd, a.sin_addr.s_addr) : 0;
-            if (!index || setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0) { close(fd); continue; }
+            if (!index || (!dm_net_internet_enabled() && !dm_net_relay_enabled() && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0)) { close(fd); continue; }
             child.scope = index; child.conn_addr = a.sin_addr.s_addr; child.conn_port = a.sin_port;
             result = net_register_slot(fd, child);
             if (result >= 0) net_addr_out(addr, len, &a);
@@ -564,6 +1399,24 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
 int dm_net_name(int guest, void *addr, unsigned *len, int peer) {
     if (!addr || !len) return net_error(14);
     net_ref r; if (net_borrow(guest, &r)) return -1;
+    if (r.relay) {
+        net_slot *s = net_lock_slot(&r);
+        if (!s) { close(r.fd); return -1; }
+        struct sockaddr_in a = {0};
+        int err = 0;
+        if (peer) {
+            if (s->connection == NET_UNCONNECTED) err = 107;
+            else { a.sin_addr.s_addr = s->conn_addr; a.sin_port = s->conn_port; }
+        } else if (s->bound_port) {
+            a.sin_addr.s_addr = s->bound_addr ? s->bound_addr : dm_relay_vip();
+            a.sin_port = htons(s->bound_port);
+        }
+        pthread_mutex_unlock(&g_net_lock);
+        close(r.fd);
+        if (err) return net_error(err);
+        net_addr_out(addr, len, &a);
+        return 0;
+    }
     if (!dm_net_lan_isolated()) {
         struct sockaddr_in a = {0}; socklen_t n = sizeof a;
         int result = peer ? getpeername(r.fd, (struct sockaddr *)&a, &n) : getsockname(r.fd, (struct sockaddr *)&a, &n), err = errno; close(r.fd);
@@ -589,6 +1442,14 @@ int dm_net_name(int guest, void *addr, unsigned *len, int peer) {
 int dm_net_shutdown(int guest, int how) {
     if (how < 0 || how > 2) return net_error(22);
     net_ref r; if (net_borrow(guest, &r)) return -1;
+    if (r.relay) {
+        net_slot *s = net_lock_slot(&r);
+        if (!s) { close(r.fd); return -1; }
+        if (how != 1) { s->shutdown_rd = 1; relay_queue_clear_locked(s); }
+        if (how != 0) s->shutdown_wr = 1;
+        pthread_mutex_unlock(&g_net_lock);
+        close(r.fd); return 0;
+    }
     static const int methods[] = {SHUT_RD, SHUT_WR, SHUT_RDWR};
     if (dm_net_lan_isolated()) {
         // Under g_net_lock so a read shutdown never falls between a UDP receive's peek and consume (net_udp_head)
@@ -669,6 +1530,36 @@ long dm_net_recv(int guest, void *buf, unsigned long len, int flags, void *addr,
     int hostflags = net_message_flags(flags, 0); if (hostflags < 0) return -1;
     net_ref r; if (net_borrow(guest, &r)) return -1;
     uint64_t start = net_ms(); long result = -1; size_t total = 0; struct sockaddr_in a = {0};
+    if (r.relay) {
+        dm_guest_write_prepare(buf, len);
+        for (;;) {
+            net_slot *s = net_lock_slot(&r);
+            if (!s) { close(r.fd); return -1; }
+            relay_rx *node = s->rx_head;
+            if (node) {
+                size_t got = node->len < len ? node->len : len;
+                if (got) memcpy(buf, node->data, got);
+                a.sin_addr.s_addr = node->src_n; a.sin_port = htons(node->src_port);
+                if (!(flags & NX_MSG_PEEK)) {
+                    s->rx_head = node->next;
+                    if (!s->rx_head) s->rx_tail = NULL;
+                    s->rx_count--;
+                    free(node);
+                    if (!s->rx_count) { char b[64]; while (recv(s->native, b, sizeof b, MSG_DONTWAIT) > 0) {} }
+                }
+                pthread_mutex_unlock(&g_net_lock);
+                close(r.fd);
+                if (addr) net_addr_out(addr, addrlen, &a);
+                return (long)got;
+            }
+            int shut = s->shutdown_rd;
+            pthread_mutex_unlock(&g_net_lock);
+            if (shut) { close(r.fd); if (addr) *addrlen = 0; return 0; }
+            if (r.nonblock || (flags & NX_MSG_DONTWAIT)) { close(r.fd); return net_error(11); }
+            int w = net_wait(&r, POLLIN, r.recv_ms, start);
+            if (w) { close(r.fd); return net_error(w); }
+        }
+    }
     if (!dm_net_lan_isolated()) {
         int have_addr = 0;
         for (;;) {
@@ -799,6 +1690,30 @@ long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const
     int hostflags = net_message_flags(flags, 1); if (hostflags < 0) return -1;
     net_ref r; if (net_borrow(guest, &r)) return -1;
     if (r.type == 2 && len > NET_UDP_MAX) { close(r.fd); return net_error(90); }   // EMSGSIZE
+    if (r.relay) {
+        net_slot *s = net_lock_slot(&r);
+        if (!s) { close(r.fd); return -1; }
+        uint32_t dst = addr ? a.sin_addr.s_addr : s->conn_addr;
+        uint16_t dst_port = addr ? ntohs(a.sin_port) : ntohs(s->conn_port);
+        int err = 0;
+        if (s->shutdown_wr) err = 108;
+        else if (!addr && s->connection == NET_UNCONNECTED) err = 89;
+        else if (!dst) err = 22;
+        int broadcast = dst == INADDR_BROADCAST || dst == dm_relay_broadcast();
+        if (!err && broadcast && !s->broadcast) err = 13;
+        if (!err && !broadcast && !net_loopback(dst) && !relay_in_subnet(dst)) err = 101;
+        if (!err && !s->bound_port && !(s->bound_port = relay_alloc_port_locked())) err = 98;
+        uint16_t src_port = s->bound_port;
+        pthread_mutex_unlock(&g_net_lock);
+        close(r.fd);
+        if (err) return net_error(err);
+        if (dst == dm_relay_vip() || net_loopback(dst)) {   // the relay does not loop our own packets back
+            relay_deliver_guest(net_loopback(dst) ? htonl(INADDR_LOOPBACK) : dst, src_port, dst, dst_port, buf, len);
+            return (long)len;
+        }
+        if (dm_relay_send_udp(dst, dst_port, src_port, buf, len)) return net_error(101);
+        return (long)len;
+    }
     uint64_t start = net_ms();
     if (!dm_net_lan_isolated()) {
         long result;
@@ -914,6 +1829,30 @@ int dm_net_sockopt(int guest, int level, int option, void *value, unsigned *len,
         pthread_mutex_unlock(&g_net_lock);
         if (live && !set) { memcpy(value, &v, 4); *len = 4; }
         close(r.fd); return live ? 0 : net_error(9);
+    }
+    if (r.relay) {   // virtual socket: shadow the options guests read back, refuse the rest like LAN mode
+        if (level == 0xffff && option == 128) { close(r.fd); return 0; }   // SO_LINGER: no TCP close to linger over
+        if (*len < 4 || (set && *len != 4)) { close(r.fd); return net_error(22); }
+        int v = 0;
+        if (set) memcpy(&v, value, 4); else dm_guest_write_prepare(value, 4);
+        net_slot *s = net_lock_slot(&r);
+        if (!s) { close(r.fd); return -1; }
+        int err = 0;
+        if (level == 0xffff && option == 32) { if (set) s->broadcast = !!v; else v = s->broadcast; }
+        else if (level == 0xffff && option == 0x1008) { if (set) err = 92; else v = 2; }
+        else if (level == 0xffff && option == 0x1007) { if (set) err = 92; else v = 0; }
+        else if (level == 0xffff && (option == 0x1001 || option == 0x1002)) { if (!set) v = 262144; }
+        else if (level == 0xffff && (option == 4 || option == 512)) { if (set) s->reuse = !!v; else v = s->reuse; }
+        else if (level == 0xffff && (option == 8 || option == 16 ||
+                                     option == 256 || option == 0x800 || option == 1)) { if (!set) v = option == 0x800; }
+        else if (level == 0 && option == 4) { if (set) { if ((unsigned)v > 255) err = 22; else s->ttl = v; } else v = s->ttl; }
+        else if (level == 0 && option == 3) { if (!set) v = 0; }
+        else err = 92;
+        pthread_mutex_unlock(&g_net_lock);
+        close(r.fd);
+        if (err) return net_error(err);
+        if (!set) { memcpy(value, &v, 4); *len = 4; }
+        return 0;
     }
     int hl, ho; unsigned size;
     if (net_option(level, option, &hl, &ho, &size)) { close(r.fd); return -1; }
@@ -1144,6 +2083,37 @@ int dm_net_ipconfig(uint32_t *address, uint32_t *mask) {
     if (address) *address = 0;
     if (mask) *mask = 0;
     if (!dm_net_enabled()) return -1;
+    if (dm_net_relay_enabled()) {
+        (void)dm_relay_start();   // synchronous resolve/connect; vip is known even if the relay is down
+        uint32_t vip = dm_relay_vip();
+        if (!vip) return -1;
+        if (address) *address = vip;
+        if (mask) *mask = dm_relay_mask();
+        return 0;
+    }
+    if (dm_net_internet_enabled()) {
+        // Advertise the address peers can reach: the route source toward the first typed peer (the VPN
+        // address under Tailscale), not the Wi-Fi address. Pia embeds this in node info.
+        pthread_once(&g_manual_once, net_parse_manual_peers);
+        if (g_nmanual_peers) {
+            int s = socket(AF_INET, SOCK_DGRAM, 0);
+            if (s >= 0) {
+                struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(11452)}, me = {0};
+                to.sin_addr.s_addr = g_manual_peers[0];
+                socklen_t n = sizeof me;
+                int ok = !connect(s, (struct sockaddr *)&to, sizeof to) &&
+                    !getsockname(s, (struct sockaddr *)&me, &n) && me.sin_family == AF_INET && me.sin_addr.s_addr;
+                close(s);
+                if (ok) {
+                    if (address) *address = me.sin_addr.s_addr;
+                    // 100.64.0.0/10 is the mesh-VPN CGNAT range; report it so subnet logic keeps peers on-link.
+                    if (mask) *mask = (ntohl(me.sin_addr.s_addr) & 0xffc00000u) == 0x64400000u
+                        ? htonl(0xffc00000u) : htonl(0xffffff00u);
+                    return 0;
+                }
+            }
+        }
+    }
     if (dm_net_lan_isolated()) {
         const dm_lan_hooks_t *h = net_lan_hooks();
         if (h && h->wifi_ipconfig && !h->wifi_ipconfig(address, mask)) return 0;

@@ -1,5 +1,11 @@
 // Network-mode nn::socket transport (hle_net_backend.c): real Darwin IPv4 TCP/UDP sockets behind the guest's BSD ABI.
 // Off by default. DM_NETWORK=lan turns on on-link LAN-isolated IPv4 sockets (+ optional LAN peer discovery/fanout); DM_NETWORK=online turns on unrestricted IPv4 sockets.
+// DM_NETWORK=relay carries LDN + guest UDP over a public switch-lan-play relay (DM_RELAY_SERVER, default switch.lan-play.com:11451) inside a pseudo-room:
+// DM_ROOM (default "banana") hashes to virtual subnet 10.13.<hash>.0/24; only same-/24 sources are accepted (client-side isolation, broadcast still on the wire).
+// DM_NETWORK=lanywhere speaks the real LANywhere room protocol (augustocco/lanywhere docs/PROTOCOL.md):
+// TCP+UDP 11460, DM_LANYWHERE_SERVER (default 129.38.114.182:11460, the public server's LAN Play gateway IP),
+// DM_ROOM=<6-letter code> joins that private room, DM_ROOM unset/"create" creates one and logs its code.
+// Server assigns vip 10.13.x.x/16 + resume token; reconnects RESUME the same seat (index/vip/token).
 // With DM_NETWORK off/unset, hle_net.c's offline local UDP/EventFd service answers every call unchanged.
 // The guest's descriptors here start at DM_NET_FD_BASE, above the offline service's range (0..63), so both fit one fd_set namespace. In network mode the event descriptors
 // are this table's too (dm_net_eventfd), so one host poll waits on sockets and event descriptors together.
@@ -8,11 +14,33 @@
 #include <stdint.h>
 
 enum { DM_NET_FD_BASE = 64, DM_NET_FD_END = 1024, DM_NET_LAN_PEER_CAP = 16 };   // fd_set holds 1024 descriptors
-typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2 } dm_net_mode_t;
-dm_net_mode_t dm_net_mode(void);            // DM_NETWORK: "lan", "online", else off (read once)
+typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2, DM_NET_INTERNET = 3, DM_NET_RELAY = 4, DM_NET_LANYWHERE = 5 } dm_net_mode_t;
+dm_net_mode_t dm_net_mode(void);            // DM_NETWORK: "lan", "online", "internet", "relay", else off (read once)
 int dm_net_enabled(void);                   // dm_net_mode() != DM_NET_OFF (kept as a function so offline tests can stub it)
-static inline int dm_net_lan_isolated(void) { return dm_net_mode() == DM_NET_LAN; }
+// "internet" is LDN (hle_ldn.c) carried to typed DM_LAN_PEERS over a routable path (e.g. a mesh VPN):
+// same admission/fanout machinery as "lan", but manual peers may be off-subnet and egress is not TTL/interface pinned.
+static inline int dm_net_lan_isolated(void) { dm_net_mode_t m = dm_net_mode(); return m == DM_NET_LAN || m == DM_NET_INTERNET || m == DM_NET_RELAY || m == DM_NET_LANYWHERE; }
+static inline int dm_net_internet_enabled(void) { return dm_net_mode() == DM_NET_INTERNET; }
 static inline int dm_net_online_enabled(void) { return dm_net_mode() == DM_NET_ONLINE; }
+static inline int dm_net_lanywhere_enabled(void) { return dm_net_mode() == DM_NET_LANYWHERE; }
+// "relay" and "lanywhere" share the virtual-UDP-socket + LDN-handler machinery in hle_net_backend.c;
+// only the wire transport differs, so relay_enabled covers both virtual transports.
+static inline int dm_net_relay_enabled(void) { dm_net_mode_t m = dm_net_mode(); return m == DM_NET_RELAY || m == DM_NET_LANYWHERE; }
+// Relay transport (hle_net_backend.c), used by hle_ldn.c. Addresses network order, ports host order.
+// dm_relay_start resolves/connects the relay and spawns keepalive+recv threads (idempotent, retries throttled); 0 on success.
+int dm_relay_start(void);
+uint32_t dm_relay_vip(void);         // own virtual IPv4 (0 unless relay)
+uint32_t dm_relay_mask(void);        // /24 mask
+uint32_t dm_relay_broadcast(void);   // virtual subnet broadcast
+int dm_relay_send_udp(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, const void *buf, size_t len);
+// Inbound LDN-port datagrams (dst 11452/11453/11454 or src 11452) go to this handler instead of guest sockets.
+typedef void (*dm_relay_ldn_fn)(uint32_t src_n, uint16_t src_port, uint16_t dst_port, const uint8_t *buf, size_t len);
+void dm_relay_set_ldn_handler(dm_relay_ldn_fn fn);
+// LANywhere (DM_NETWORK=lanywhere): LDN control rides the room server's TCP RELAY frames instead of UDP.
+// ldn_msg is LANywhere's LdnMsg (1 SCAN, 2 SCAN_RESP, 3 CONNECT, 4 SYNC, 5 DISCONNECT); dst_n is the peer
+// virtual IP, or the subnet broadcast for "all other room members". Inbound RELAY frames are re-encoded as
+// ldn_mitm frames and delivered through the same dm_relay_ldn_fn handler, so hle_ldn.c state is shared.
+int dm_lanywhere_send_ldn(uint8_t ldn_msg, const void *data, size_t len, uint32_t dst_n);
 static inline int dm_net_owns(int fd) { return fd >= DM_NET_FD_BASE && fd < DM_NET_FD_END; }
 
 // Optional LAN discovery hooks registered by lan_discovery.m (or a test fixture). Points to static/process-lifetime storage, or NULL to clear.

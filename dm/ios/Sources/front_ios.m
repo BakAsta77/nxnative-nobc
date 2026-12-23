@@ -174,7 +174,7 @@ static void launcher_done(void) { [g_root startGame]; }
 - (void)startGame {
     if (self.game) return;
     const char *net = getenv("DM_NETWORK");
-    if (net && !strcmp(net, "lan")) {
+    if (net && (!strcmp(net, "lan") || !strcmp(net, "internet"))) {
         dm_lan_apply_saved_peers();
         dm_lan_discovery_start();   // A prompt still on screen does not hold the game or clear the player's choice.
     }
