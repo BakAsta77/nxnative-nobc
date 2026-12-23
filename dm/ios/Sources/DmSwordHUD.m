@@ -1,78 +1,165 @@
-// DmSwordHUD.m — draft implementation. Plain UIKit/CoreGraphics, no assets.
-// Geometry: fractions of safe-area size from the approved mockup (HUD_CUSTOM.md).
+// DmSwordHUD.m — plain UIKit/CoreGraphics, no assets.
+// Geometry: centre fractions of the safe area, diameter as a fraction of
+// safe-area height. Defaults are spread so no two controls overlap on a
+// landscape phone (the first layout packed ZL/L/R/ZR, -/gear/+ and the
+// face diamond into each other). Every control except the fixed gear can
+// be dragged/pinched in edit mode; layout persists per name as "x,y,scale".
 #import "DmSwordHUD.h"
+#include <math.h>
+#include <stdio.h>
+
+static NSString *const kLayoutKey = @"DmSwordHUDLayout.v1";
+static NSString *const kStick = @"Stick";
+
+typedef struct { DmSwordHUDButton button; const char *name; CGFloat x, y, d; } DmHUDDef;
+// button -1 = joystick. Letter-only glyphs, no text labels.
+static const DmHUDDef kDefs[] = {
+    {DmSwordHUDButtonA, "A", 0.928, 0.700, 0.26},
+    {DmSwordHUDButtonX, "X", 0.838, 0.555, 0.155},
+    {DmSwordHUDButtonY, "Y", 0.752, 0.700, 0.155},
+    {DmSwordHUDButtonB, "B", 0.838, 0.845, 0.155},
+    {DmSwordHUDButtonMinus, "Minus", 0.420, 0.065, 0.095},
+    {DmSwordHUDButtonGear, "Gear", 0.500, 0.065, 0.095},
+    {DmSwordHUDButtonPlus, "Plus", 0.580, 0.065, 0.095},
+    {DmSwordHUDButtonZL, "ZL", 0.725, 0.065, 0.095},
+    {DmSwordHUDButtonL, "L", 0.805, 0.065, 0.095},
+    {DmSwordHUDButtonR, "R", 0.885, 0.065, 0.095},
+    {DmSwordHUDButtonZR, "ZR", 0.960, 0.065, 0.095},
+    {DmSwordHUDButtonMap, "Map", 0.062, 0.130, 0.15},
+    {DmSwordHUDButtonParty, "Party", 0.155, 0.130, 0.15},
+    {DmSwordHUDButtonDpadUp, "DpadUp", 0.228, 0.515, 0.09},
+    {DmSwordHUDButtonDpadDown, "DpadDown", 0.228, 0.665, 0.09},
+    {DmSwordHUDButtonDpadLeft, "DpadLeft", 0.183, 0.590, 0.09},
+    {DmSwordHUDButtonDpadRight, "DpadRight", 0.273, 0.590, 0.09},
+    {(DmSwordHUDButton)-1, "Stick", 0.105, 0.760, 0.34},
+};
+static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 
 @interface DmSwordHUDView ()
+@property (nonatomic) NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *pos; // name -> [x, y, scale]
 @property (nonatomic) NSMutableDictionary<NSNumber *, NSNumber *> *touchButton; // touch ptr -> button
 @property (nonatomic) UITouch *stickTouch;
 @property (nonatomic) UITouch *cameraTouch;
 @property (nonatomic) CGPoint cameraStart;
-@property (nonatomic) CGPoint knobOffset; // points from joystick centre
+@property (nonatomic) CGPoint knobOffset;
 @property (nonatomic) NSMutableSet<NSNumber *> *pressed;
+@property (nonatomic) BOOL editing;
+@property (nonatomic) NSString *dragName;
+@property (nonatomic) UITouch *dragTouch;
+@property (nonatomic) CGPoint dragGrab; // centre - touch point
+@property (nonatomic) UIView *editBar;
+@property (nonatomic) UIPinchGestureRecognizer *pinch;
+@property (nonatomic) NSString *pinchName;
+@property (nonatomic) CGFloat pinchFrom;
 @end
 
 @implementation DmSwordHUDView
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        _labelY = @"Y-Comm";
         _showDpad = YES;
         _touchButton = [NSMutableDictionary dictionary];
         _pressed = [NSMutableSet set];
+        _pos = [NSMutableDictionary dictionary];
+        [self loadLayout];
         self.backgroundColor = UIColor.clearColor;
         self.opaque = NO;
         self.multipleTouchEnabled = YES;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(editPinch:)];
+        _pinch.enabled = NO;
+        [self addGestureRecognizer:_pinch];
     }
     return self;
 }
 
-// Each entry: button, centre-x frac, centre-y frac, diameter frac of height, label.
-- (NSArray<NSArray *> *)layout {
-    NSMutableArray *items = [NSMutableArray arrayWithArray:@[
-        @[@(DmSwordHUDButtonA), @0.905, @0.72, @0.34, @"Interact"],
-        @[@(DmSwordHUDButtonX), @0.808, @0.63, @0.19, @"Menu"],
-        @[@(DmSwordHUDButtonY), @0.737, @0.75, @0.19, self.labelY ?: @""],
-        @[@(DmSwordHUDButtonB), @0.808, @0.87, @0.19, @"Run"],
-        @[@(DmSwordHUDButtonMinus), @0.455, @0.065, @0.11, @""],
-        @[@(DmSwordHUDButtonGear),  @0.500, @0.065, @0.11, @""],
-        @[@(DmSwordHUDButtonPlus),  @0.545, @0.065, @0.11, @""],
-        @[@(DmSwordHUDButtonZL), @0.815, @0.065, @0.10, @""],
-        @[@(DmSwordHUDButtonL),  @0.875, @0.065, @0.10, @""],
-        @[@(DmSwordHUDButtonR),  @0.925, @0.065, @0.10, @""],
-        @[@(DmSwordHUDButtonZR), @0.968, @0.065, @0.10, @""],
-    ]];
-    if (self.showMapParty) {
-        [items addObjectsFromArray:@[
-            @[@(DmSwordHUDButtonMap),   @0.062, @0.13, @0.17, @"Map"],
-            @[@(DmSwordHUDButtonParty), @0.152, @0.13, @0.17, @"Party"],
-        ]];
+#pragma mark - Layout storage
+
+- (void)loadLayout {
+    [self.pos removeAllObjects];
+    for (NSUInteger i = 0; i < kDefCount; i++)
+        self.pos[@(kDefs[i].name)] = [NSMutableArray arrayWithArray:@[@(kDefs[i].x), @(kDefs[i].y), @1.0]];
+    NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:kLayoutKey];
+    for (NSString *name in saved) {
+        if (!self.pos[name] || [name isEqualToString:@"Gear"]) continue; // gear stays fixed
+        double x, y, s;
+        NSString *v = saved[name];
+        if (![v isKindOfClass:NSString.class] ||
+            sscanf(v.UTF8String, "%lf,%lf,%lf", &x, &y, &s) != 3 ||
+            !isfinite(x) || !isfinite(y) || !isfinite(s)) continue;
+        if (x < 0 || x > 1 || y < 0 || y > 1) continue;
+        self.pos[name] = [NSMutableArray arrayWithArray:@[@(x), @(y), @(MIN(MAX(s, 0.6), 1.6))]];
     }
-    if (self.showDpad) { // small, above joystick; needed for menus
-        [items addObjectsFromArray:@[
-            @[@(DmSwordHUDButtonDpadUp),    @0.250, @0.55, @0.11, @""],
-            @[@(DmSwordHUDButtonDpadDown),  @0.250, @0.71, @0.11, @""],
-            @[@(DmSwordHUDButtonDpadLeft),  @0.205, @0.63, @0.11, @""],
-            @[@(DmSwordHUDButtonDpadRight), @0.295, @0.63, @0.11, @""],
-        ]];
+}
+- (void)saveLayout {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < kDefCount; i++) {
+        NSString *name = @(kDefs[i].name);
+        NSArray<NSNumber *> *p = self.pos[name];
+        if (fabs(p[0].doubleValue - kDefs[i].x) > 1e-4 ||
+            fabs(p[1].doubleValue - kDefs[i].y) > 1e-4 ||
+            fabs(p[2].doubleValue - 1) > 1e-3)
+            out[name] = [NSString stringWithFormat:@"%.4f,%.4f,%.3f",
+                         p[0].doubleValue, p[1].doubleValue, p[2].doubleValue];
     }
-    return items;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if (out.count) [ud setObject:out forKey:kLayoutKey];
+    else [ud removeObjectForKey:kLayoutKey];
+}
+- (void)resetLayout {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:kLayoutKey];
+    [self loadLayout];
+    self.dragName = nil;
+    [self setNeedsDisplay];
 }
 
-- (CGRect)rectForItem:(NSArray *)item in:(CGRect)safe {
-    CGFloat d = [item[3] doubleValue] * safe.size.height;
-    CGPoint c = CGPointMake(safe.origin.x + [item[1] doubleValue] * safe.size.width,
-                            safe.origin.y + [item[2] doubleValue] * safe.size.height);
-    return CGRectMake(c.x - d / 2, c.y - d / 2, d, d);
+- (BOOL)visible:(NSString *)name {
+    if ([name isEqualToString:@"Map"] || [name isEqualToString:@"Party"]) return self.showMapParty;
+    if ([name hasPrefix:@"Dpad"]) return self.showDpad;
+    return YES;
 }
-- (CGRect)joystickRectIn:(CGRect)safe {
-    return [self rectForItem:@[@0, @0.12, @0.78, @0.42, @""] in:safe];
+- (const DmHUDDef *)defForName:(NSString *)name {
+    for (NSUInteger i = 0; i < kDefCount; i++)
+        if ([name isEqualToString:@(kDefs[i].name)]) return &kDefs[i];
+    return NULL;
 }
 - (CGRect)safeRect {
     UIEdgeInsets i = self.safeAreaInsets;
     return CGRectMake(i.left, i.top,
-                      self.bounds.size.width - i.left - i.right,
-                      self.bounds.size.height - i.top - i.bottom);
+                      MAX(self.bounds.size.width - i.left - i.right, 1),
+                      MAX(self.bounds.size.height - i.top - i.bottom, 1));
+}
+- (CGRect)rectForName:(NSString *)name in:(CGRect)safe {
+    const DmHUDDef *def = [self defForName:name];
+    NSArray<NSNumber *> *p = self.pos[name];
+    CGFloat d = def->d * p[2].doubleValue * safe.size.height;
+    CGPoint c = CGPointMake(safe.origin.x + p[0].doubleValue * safe.size.width,
+                            safe.origin.y + p[1].doubleValue * safe.size.height);
+    return CGRectMake(c.x - d / 2, c.y - d / 2, d, d);
+}
+
+// Nearest control whose circle (plus a little slop) contains the point,
+// judged by distance relative to radius so a big neighbour never steals a
+// small button's touch. Gear is never picked: its touch falls through to
+// the classic menu button (hitTest), in edit mode too.
+- (NSString *)pickAt:(CGPoint)point includeStick:(BOOL)stick {
+    CGRect safe = self.safeRect;
+    NSString *best = nil;
+    CGFloat bestRatio = CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < kDefCount; i++) {
+        NSString *name = @(kDefs[i].name);
+        if (![self visible:name] || [name isEqualToString:@"Gear"]) continue;
+        if (!stick && [name isEqualToString:kStick]) continue;
+        CGRect r = [self rectForName:name in:safe];
+        CGFloat radius = r.size.width / 2;
+        CGFloat slop = MIN(14, radius * 0.4);
+        CGFloat dist = hypot(point.x - CGRectGetMidX(r), point.y - CGRectGetMidY(r));
+        if (dist <= radius + slop && dist / (radius + slop) < bestRatio) {
+            bestRatio = dist / (radius + slop);
+            best = name;
+        }
+    }
+    return best;
 }
 
 #pragma mark - Drawing
@@ -88,54 +175,30 @@
     CGContextSetLineWidth(ctx, MAX(1.5, r.size.width * 0.02));
     CGContextStrokeEllipseInRect(ctx, CGRectInset(r, 1, 1));
 }
-
-- (void)drawText:(NSString *)s centredIn:(CGRect)r size:(CGFloat)size bold:(BOOL)bold {
+- (void)drawText:(NSString *)s centredIn:(CGRect)r size:(CGFloat)size color:(UIColor *)color {
     if (!s.length) return;
-    UIFont *f = bold ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
-    NSDictionary *a = @{NSFontAttributeName: f, NSForegroundColorAttributeName: UIColor.whiteColor,
-                        NSShadowAttributeName: [self textShadow]};
+    UIFont *f = [UIFont boldSystemFontOfSize:size];
+    NSShadow *sh = [NSShadow new];
+    sh.shadowColor = [UIColor.blackColor colorWithAlphaComponent:0.6];
+    sh.shadowOffset = CGSizeMake(0, 1); sh.shadowBlurRadius = 3;
+    NSDictionary *a = @{NSFontAttributeName: f, NSForegroundColorAttributeName: color,
+                        NSShadowAttributeName: sh};
     CGSize ts = [s sizeWithAttributes:a];
     [s drawAtPoint:CGPointMake(CGRectGetMidX(r) - ts.width / 2,
                                CGRectGetMidY(r) - ts.height / 2) withAttributes:a];
 }
-- (NSShadow *)textShadow {
-    NSShadow *sh = [NSShadow new];
-    sh.shadowColor = [UIColor.blackColor colorWithAlphaComponent:0.6];
-    sh.shadowOffset = CGSizeMake(0, 1); sh.shadowBlurRadius = 3;
-    return sh;
-}
-
-- (void)drawRect:(CGRect)rect {
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    CGRect safe = self.safeRect;
-    CGFloat h = safe.size.height;
-
-    // Joystick base + knob
-    CGRect joy = [self joystickRectIn:safe];
-    [self drawGlassCircle:joy pressed:self.stickTouch != nil ctx:ctx];
-    CGFloat kd = h * 0.18;
-    CGPoint kc = CGPointMake(CGRectGetMidX(joy) + self.knobOffset.x,
-                             CGRectGetMidY(joy) + self.knobOffset.y);
-    [self drawGlassCircle:CGRectMake(kc.x - kd / 2, kc.y - kd / 2, kd, kd)
-                  pressed:self.stickTouch != nil ctx:ctx];
-
-    for (NSArray *item in [self layout]) {
-        DmSwordHUDButton b = [item[0] integerValue];
-        CGRect r = [self rectForItem:item in:safe];
-        BOOL pressed = [self.pressed containsObject:@(b)];
-        if (b == DmSwordHUDButtonA) {
-            [self drawPokeBallA:r pressed:pressed ctx:ctx];
-        } else {
-            [self drawGlassCircle:r pressed:pressed ctx:ctx];
-            [self drawText:[self glyphForButton:b] centredIn:r
-                      size:r.size.width * 0.38 bold:YES];
-        }
-        NSString *label = item[4];
-        if (label.length) {
-            CGRect lr = CGRectMake(r.origin.x - 20, CGRectGetMaxY(r) + 2,
-                                   r.size.width + 40, h * 0.05);
-            [self drawText:label centredIn:lr size:MAX(11, h * 0.035) bold:NO];
-        }
+- (NSString *)glyphForButton:(DmSwordHUDButton)b {
+    switch (b) {
+        case DmSwordHUDButtonA: return @"A"; case DmSwordHUDButtonB: return @"B";
+        case DmSwordHUDButtonX: return @"X"; case DmSwordHUDButtonY: return @"Y";
+        case DmSwordHUDButtonL: return @"L"; case DmSwordHUDButtonR: return @"R";
+        case DmSwordHUDButtonZL: return @"ZL"; case DmSwordHUDButtonZR: return @"ZR";
+        case DmSwordHUDButtonMinus: return @"−"; case DmSwordHUDButtonPlus: return @"+";
+        case DmSwordHUDButtonGear: return @"⚙";
+        case DmSwordHUDButtonDpadUp: return @"▲"; case DmSwordHUDButtonDpadDown: return @"▼";
+        case DmSwordHUDButtonDpadLeft: return @"◀"; case DmSwordHUDButtonDpadRight: return @"▶";
+        case DmSwordHUDButtonMap: return @"M"; case DmSwordHUDButtonParty: return @"P";
+        default: return @"";
     }
 }
 
@@ -161,22 +224,128 @@
     CGContextFillEllipseInRect(ctx, c);
     [[UIColor.blackColor colorWithAlphaComponent:0.85] setStroke];
     CGContextStrokeEllipseInRect(ctx, c);
-    [self drawText:@"A" centredIn:c size:cd * 0.55 bold:YES];
-    // black text would read better on white centre; redraw:
-    // (kept white-with-shadow in draft; adjust at integration)
+    [self drawText:@"A" centredIn:c size:cd * 0.55 color:UIColor.blackColor];
 }
 
-- (NSString *)glyphForButton:(DmSwordHUDButton)b {
-    switch (b) {
-        case DmSwordHUDButtonB: return @"B"; case DmSwordHUDButtonX: return @"X";
-        case DmSwordHUDButtonY: return @"Y"; case DmSwordHUDButtonL: return @"L";
-        case DmSwordHUDButtonR: return @"R"; case DmSwordHUDButtonZL: return @"ZL";
-        case DmSwordHUDButtonZR: return @"ZR"; case DmSwordHUDButtonMinus: return @"−";
-        case DmSwordHUDButtonPlus: return @"+"; case DmSwordHUDButtonGear: return @"⚙";
-        case DmSwordHUDButtonDpadUp: return @"▲"; case DmSwordHUDButtonDpadDown: return @"▼";
-        case DmSwordHUDButtonDpadLeft: return @"◀"; case DmSwordHUDButtonDpadRight: return @"▶";
-        case DmSwordHUDButtonMap: return @"🗺"; case DmSwordHUDButtonParty: return @"●";
-        default: return @"";
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGRect safe = self.safeRect;
+    if (self.editing) {
+        [[UIColor.blackColor colorWithAlphaComponent:0.30] setFill];
+        CGContextFillRect(ctx, self.bounds);
+    }
+    // Joystick base + knob
+    CGRect joy = [self rectForName:kStick in:safe];
+    [self drawGlassCircle:joy pressed:self.stickTouch != nil ctx:ctx];
+    CGFloat kd = joy.size.width * 0.45;
+    CGPoint kc = CGPointMake(CGRectGetMidX(joy) + self.knobOffset.x,
+                             CGRectGetMidY(joy) + self.knobOffset.y);
+    [self drawGlassCircle:CGRectMake(kc.x - kd / 2, kc.y - kd / 2, kd, kd)
+                  pressed:self.stickTouch != nil ctx:ctx];
+
+    for (NSUInteger i = 0; i < kDefCount; i++) {
+        NSString *name = @(kDefs[i].name);
+        if ([name isEqualToString:kStick] || ![self visible:name]) continue;
+        DmSwordHUDButton b = kDefs[i].button;
+        CGRect r = [self rectForName:name in:safe];
+        BOOL pressed = [self.pressed containsObject:@(b)];
+        if (b == DmSwordHUDButtonA) {
+            [self drawPokeBallA:r pressed:pressed ctx:ctx];
+        } else {
+            [self drawGlassCircle:r pressed:pressed ctx:ctx];
+            NSString *g = [self glyphForButton:b];
+            [self drawText:g centredIn:r
+                      size:r.size.width * (g.length > 1 ? 0.30 : 0.38)
+                     color:UIColor.whiteColor];
+        }
+    }
+    if (self.editing) { // dashed outline on everything draggable
+        for (NSUInteger i = 0; i < kDefCount; i++) {
+            NSString *name = @(kDefs[i].name);
+            if (![self visible:name] || [name isEqualToString:@"Gear"]) continue;
+            CGRect r = CGRectInset([self rectForName:name in:safe], -4, -4);
+            BOOL sel = [name isEqualToString:self.dragName] || [name isEqualToString:self.pinchName];
+            CGContextSaveGState(ctx);
+            CGFloat dash[] = {6, 4};
+            CGContextSetLineDash(ctx, 0, dash, 2);
+            [(sel ? UIColor.systemOrangeColor : UIColor.whiteColor) setStroke];
+            CGContextSetLineWidth(ctx, sel ? 3 : 1.5);
+            CGContextStrokeEllipseInRect(ctx, r);
+            CGContextRestoreGState(ctx);
+        }
+    }
+}
+
+#pragma mark - Edit mode
+
+- (void)buildEditBar {
+    UIVisualEffectView *bar = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    bar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    bar.layer.cornerRadius = 18; bar.clipsToBounds = YES;
+    UILabel *title = [UILabel new];
+    title.text = @"Drag or pinch a control";
+    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    title.textColor = UIColor.whiteColor;
+    title.adjustsFontSizeToFitWidth = YES; title.minimumScaleFactor = 0.7;
+    __weak DmSwordHUDView *w = self;
+    UIButton *(^button)(NSString *, BOOL, void (^)(void)) = ^UIButton *(NSString *name, BOOL main, void (^act)(void)) {
+        UIButtonConfiguration *c = main ? [UIButtonConfiguration filledButtonConfiguration]
+                                        : [UIButtonConfiguration grayButtonConfiguration];
+        c.title = name; c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        return [UIButton buttonWithConfiguration:c
+            primaryAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; act(); }]];
+    };
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[
+        title, button(@"Reset", NO, ^{ [w resetLayout]; }),
+        button(@"Done", YES, ^{ [w endEditing]; })]];
+    row.spacing = 10; row.alignment = UIStackViewAlignmentCenter;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar.contentView addSubview:row];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:16],
+        [row.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-16],
+        [row.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:12],
+        [row.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-12]]];
+    _editBar = bar;
+    [self addSubview:bar];
+}
+- (void)beginEditing {
+    if (self.editing) return;
+    [self releaseAllInputs];
+    self.editing = YES;
+    if (!self.editBar) [self buildEditBar];
+    self.editBar.hidden = NO;
+    self.pinch.enabled = YES;
+    [self setNeedsLayout];
+    [self setNeedsDisplay];
+    fprintf(stderr, "hud: editing Sword touch controls (drag/pinch, Done saves)\n");
+}
+- (void)endEditing {
+    if (!self.editing) return;
+    self.editing = NO;
+    self.dragName = nil; self.dragTouch = nil; self.pinchName = nil;
+    self.editBar.hidden = YES;
+    self.pinch.enabled = NO;
+    [self saveLayout];
+    [self setNeedsDisplay];
+    fprintf(stderr, "hud: Sword touch controls saved\n");
+}
+- (void)editPinch:(UIPinchGestureRecognizer *)pinch {
+    if (!self.editing) return;
+    if (pinch.state == UIGestureRecognizerStateBegan) {
+        self.pinchName = self.dragName ?: [self pickAt:[pinch locationInView:self] includeStick:YES];
+        self.pinchFrom = self.pinchName ? self.pos[self.pinchName][2].doubleValue : 1;
+    }
+    if (!self.pinchName) return;
+    if (pinch.state == UIGestureRecognizerStateBegan ||
+        pinch.state == UIGestureRecognizerStateChanged) {
+        self.pos[self.pinchName][2] = @(MIN(MAX(self.pinchFrom * pinch.scale, 0.6), 1.6));
+        [self setNeedsDisplay];
+    } else {
+        [self saveLayout];
+        self.pinchName = nil;
+        [self setNeedsDisplay];
     }
 }
 
@@ -188,40 +357,50 @@
     [self.delegate swordHUD:self button:b pressed:p];
     [self setNeedsDisplay];
 }
+// Release only when no other finger still holds the same button.
+- (void)releaseButton:(NSNumber *)b {
+    if (![self.touchButton.allValues containsObject:b])
+        [self setButton:b.integerValue pressed:NO];
+}
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     CGRect safe = self.safeRect;
     for (UITouch *t in touches) {
         CGPoint p = [t locationInView:self];
-        BOOL handled = NO;
-        // Smallest circle first so big A never steals X/Y/B; circular hitbox (no square corners)
-        NSArray *sorted = [[self layout] sortedArrayUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b){ return [a[3] compare:b[3]]; }];
-        for (NSArray *item in sorted) {
-            CGRect r = [self rectForItem:item in:safe];
-            CGFloat rad = r.size.width * 0.575; // 15% hit-slop
-            if (hypot(p.x - CGRectGetMidX(r), p.y - CGRectGetMidY(r)) <= rad) {
-                DmSwordHUDButton b = [item[0] integerValue];
-                self.touchButton[@((uintptr_t)t)] = @(b);
-                [self setButton:b pressed:YES];
-                handled = YES; break;
+        if (self.editing) {
+            if (!self.dragTouch) {
+                NSString *name = [self pickAt:p includeStick:YES];
+                if (name) {
+                    CGRect r = [self rectForName:name in:safe];
+                    self.dragName = name; self.dragTouch = t;
+                    self.dragGrab = CGPointMake(CGRectGetMidX(r) - p.x, CGRectGetMidY(r) - p.y);
+                    [self setNeedsDisplay];
+                }
             }
+            continue;
         }
-        if (handled) continue;
-        if (!self.stickTouch && hypot(p.x - CGRectGetMidX([self joystickRectIn:safe]), p.y - CGRectGetMidY([self joystickRectIn:safe])) <= [self joystickRectIn:safe].size.width * 0.5 + 20) {
+        NSString *name = [self pickAt:p includeStick:NO];
+        if (name) {
+            DmSwordHUDButton b = [self defForName:name]->button;
+            self.touchButton[@((uintptr_t)t)] = @(b);
+            [self setButton:b pressed:YES];
+            continue;
+        }
+        CGRect joy = [self rectForName:kStick in:safe];
+        if (!self.stickTouch &&
+            hypot(p.x - CGRectGetMidX(joy), p.y - CGRectGetMidY(joy)) <= joy.size.width / 2 + 36) {
             self.stickTouch = t; [self updateStick:t];
         } else if (!self.cameraTouch && p.x > self.bounds.size.width * 0.45) {
             self.cameraTouch = t; self.cameraStart = p; // R-stick swipe
         }
-        // touches elsewhere fall through conceptually: host may forward
-        // to game touch screen if its classic layout does so.
     }
 }
 
 - (void)updateStick:(UITouch *)t {
-    CGRect joy = [self joystickRectIn:self.safeRect];
+    CGRect joy = [self rectForName:kStick in:self.safeRect];
     CGPoint c = CGPointMake(CGRectGetMidX(joy), CGRectGetMidY(joy));
     CGPoint p = [t locationInView:self];
-    CGFloat maxR = joy.size.width * 0.30;
+    CGFloat maxR = joy.size.width * 0.31;
     CGFloat dx = p.x - c.x, dy = p.y - c.y;
     CGFloat len = hypot(dx, dy);
     if (len > maxR) { dx *= maxR / len; dy *= maxR / len; }
@@ -234,24 +413,63 @@
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *t in touches) {
-        if (t == self.stickTouch) [self updateStick:t];
-        else if (t == self.cameraTouch) {
-            CGPoint p = [t locationInView:self];
-            CGFloat scale = 90.0; // points of swipe = full deflection; tune on device
+        CGPoint p = [t locationInView:self];
+        if (self.editing) {
+            if (t == self.dragTouch && self.dragName) {
+                CGRect safe = self.safeRect;
+                CGRect r = [self rectForName:self.dragName in:safe];
+                CGFloat mx = MIN(r.size.width / 2, safe.size.width / 2);
+                CGFloat my = MIN(r.size.height / 2, safe.size.height / 2);
+                CGPoint c = CGPointMake(
+                    MIN(MAX(p.x + self.dragGrab.x, CGRectGetMinX(safe) + mx), CGRectGetMaxX(safe) - mx),
+                    MIN(MAX(p.y + self.dragGrab.y, CGRectGetMinY(safe) + my), CGRectGetMaxY(safe) - my));
+                self.pos[self.dragName][0] = @((c.x - safe.origin.x) / safe.size.width);
+                self.pos[self.dragName][1] = @((c.y - safe.origin.y) / safe.size.height);
+                [self setNeedsDisplay];
+            }
+            continue;
+        }
+        if (t == self.stickTouch) { [self updateStick:t]; continue; }
+        if (t == self.cameraTouch) {
+            CGFloat scale = 90.0; // points of swipe = full deflection
             float x = MAX(-1, MIN(1, (p.x - self.cameraStart.x) / scale));
             float y = MAX(-1, MIN(1, -(p.y - self.cameraStart.y) / scale));
             [self.delegate swordHUD:self rightStickX:x y:y];
+            continue;
         }
-        // buttons: keep held even if finger slides off (classic behaviour TBD)
+        NSNumber *cur = self.touchButton[@((uintptr_t)t)];
+        if (cur) { // slide onto a neighbouring button transfers the press
+            NSString *name = [self pickAt:p includeStick:NO];
+            if (name && [self defForName:name]->button != cur.integerValue) {
+                CGRect safe = self.safeRect;
+                const DmHUDDef *curDef = NULL;
+                for (NSUInteger i = 0; i < kDefCount; i++)
+                    if (kDefs[i].button == cur.integerValue) curDef = &kDefs[i];
+                CGRect cr = [self rectForName:@(curDef->name) in:safe];
+                if (hypot(p.x - CGRectGetMidX(cr), p.y - CGRectGetMidY(cr)) > cr.size.width * 0.625) {
+                    [self.touchButton removeObjectForKey:@((uintptr_t)t)];
+                    [self releaseButton:cur];
+                    DmSwordHUDButton b = [self defForName:name]->button;
+                    self.touchButton[@((uintptr_t)t)] = @(b);
+                    [self setButton:b pressed:YES];
+                }
+            }
+        }
     }
 }
 
 - (void)endTouches:(NSSet<UITouch *> *)touches {
     for (UITouch *t in touches) {
+        if (t == self.dragTouch) {
+            self.dragTouch = nil; self.dragName = nil;
+            [self saveLayout];
+            [self setNeedsDisplay];
+        }
         NSNumber *b = self.touchButton[@((uintptr_t)t)];
-        if (b) { [self.touchButton removeObjectForKey:@((uintptr_t)t)];
-                 if (![self.touchButton.allValues containsObject:b])
-                     [self setButton:b.integerValue pressed:NO]; }
+        if (b) {
+            [self.touchButton removeObjectForKey:@((uintptr_t)t)];
+            [self releaseButton:b];
+        }
         if (t == self.stickTouch) {
             self.stickTouch = nil; self.knobOffset = CGPointZero;
             [self.delegate swordHUD:self leftStickX:0 y:0];
@@ -278,13 +496,28 @@
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    // The gear circle is a window onto DmGamepad.m's classic menu button underneath
-    // (front_ios.m attaches this HUD above the pad; dm_gamepad_hud_mode keeps the gear
-    // centred under this circle): let that touch fall through so the in-game menu opens.
-    CGRect safe = self.safeRect;
-    CGRect gear = [self rectForItem:@[@(DmSwordHUDButtonGear), @0.500, @0.065, @0.11, @""] in:safe];
-    if (CGRectContainsPoint(CGRectInset(gear, -6, -6), point)) return nil;
+    // The gear circle is a window onto DmGamepad.m's classic menu button
+    // underneath (front_ios.m attaches this HUD above the pad; the classic
+    // gear stays centred under this circle): let that touch fall through
+    // so the in-game menu opens. In edit mode the gear is not draggable
+    // and still falls through, so the menu stays reachable.
+    CGRect gear = [self rectForName:@"Gear" in:self.safeRect];
+    if (hypot(point.x - CGRectGetMidX(gear), point.y - CGRectGetMidY(gear)) <= gear.size.width / 2 + 4)
+        return nil;
     return [super hitTest:point withEvent:event];
 }
-- (void)layoutSubviews { [super layoutSubviews]; [self setNeedsDisplay]; }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.editBar && !self.editBar.hidden) {
+        CGRect safe = self.safeRect;
+        CGFloat w = MIN(safe.size.width - 16, 460);
+        CGFloat h = [self.editBar systemLayoutSizeFittingSize:CGSizeMake(w, 0)
+            withHorizontalFittingPriority:UILayoutPriorityRequired
+            verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
+        self.editBar.frame = CGRectMake(CGRectGetMidX(safe) - w / 2,
+                                        CGRectGetMaxY(safe) - h - 8, w, h);
+        [self bringSubviewToFront:self.editBar];
+    }
+    [self setNeedsDisplay];
+}
 @end

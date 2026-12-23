@@ -32,6 +32,7 @@ void dm_touch_hud_set(unsigned long long buttons, int lx, int ly, int rx, int ry
 void dm_touch_hud_clear(void);
 void dm_gamepad_hud_mode(bool on);   // classic controls hidden, classic gear kept centred (the HUD gear touch falls through to it); the HUD hides/releases with the classic controls via the notification below
 #define DM_TOUCH_CONTROLS_HIDDEN_NOTIFICATION "DmTouchControlsHidden"   // userInfo: @"hidden" (controller/keyboard/Tap), @"release" (reset/inactive: release held HUD inputs)
+#define DM_TOUCH_EDIT_NOTIFICATION "DmTouchEditBegin"   // Edit Touch Controls picked while the Sword HUD is up: the HUD opens its own drag/pinch editor (DmSwordHUDGlue.m)
 bool dm_setting_live(const char *env, const char *value);   // front_ios.m: value NULL asks whether the running game takes env at once; otherwise applies it
 #ifdef __cplusplus
 }

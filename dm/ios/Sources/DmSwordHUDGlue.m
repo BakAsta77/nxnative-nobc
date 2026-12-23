@@ -54,7 +54,12 @@ static int axis(float v) { return (int)lrintf(MAX(-1, MIN(1, v)) * 32767); }
     // release everything so nothing sticks, and hide with the classic controls.
     if ([note.userInfo[@"release"] boolValue] || [note.userInfo[@"hidden"] boolValue])
         [self.hud releaseAllInputs];
+    if ([note.userInfo[@"hidden"] boolValue]) [self.hud endEditing];
     self.hud.hidden = [note.userInfo[@"hidden"] boolValue];
+}
+- (void)editBegin:(NSNotification *)note {
+    (void)note;   // gear menu -> Edit Touch Controls while the Sword HUD is up
+    [self.hud beginEditing];
 }
 @end
 
@@ -79,6 +84,8 @@ DmSwordHUDView *dm_sword_hud_attach(UIView *parent, id<DmSwordHUDDelegate> deleg
         [NSNotificationCenter.defaultCenter removeObserver:impl];
         [NSNotificationCenter.defaultCenter addObserver:impl selector:@selector(controlsHidden:)
             name:@DM_TOUCH_CONTROLS_HIDDEN_NOTIFICATION object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:impl selector:@selector(editBegin:)
+            name:@DM_TOUCH_EDIT_NOTIFICATION object:nil];
     }
     dm_gamepad_hud_mode(true);   // classic controls off, classic gear centred under the HUD gear
     fprintf(stderr, "hud: Sword custom touch HUD on (DM_HUD=sword)\n");

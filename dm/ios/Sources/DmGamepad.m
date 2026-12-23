@@ -1113,7 +1113,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 // The game keeps running and gets no touch input meanwhile. A touch picks the group under it and drags it, a pinch resizes the selected group (as its Size slider
 // does), Opacity fades every control; the panel switches between a floating and a fixed left stick.
 // Changes are saved as they are made: Cancel puts back what was saved when the editor opened, Reset the built-in places
-- (BOOL)editOffered { return !_tap && !_padOff && !_hudMode; }
+- (BOOL)editOffered { return !_tap && !_padOff; }   // in Sword HUD mode the HUD edits its own controls (editBegin)
 - (int)groupAt:(CGPoint)p {
     int best = -1; CGFloat bd = CGFLOAT_MAX;
     for (int g = 0; g < G_N; g++) {
@@ -1203,6 +1203,11 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 }
 - (void)editBegin {
     if (![self editOffered] || _editing) return;
+    if (_hudMode) {   // Sword custom HUD: it drags/pinches its own controls (DmSwordHUD.m)
+        [self reset];
+        [NSNotificationCenter.defaultCenter postNotificationName:@DM_TOUCH_EDIT_NOTIFICATION object:self];
+        return;
+    }
     [self reset];
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults; NSMutableDictionary *undo = [NSMutableDictionary dictionary];
     for (int i = 0; i < 4; i++) { id v = [ud objectForKey:k_arrangement_keys(i)]; if (v) undo[k_arrangement_keys(i)] = v; }
