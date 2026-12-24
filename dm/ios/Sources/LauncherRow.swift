@@ -345,7 +345,7 @@ struct SettingLine: View, Equatable {
                 )
                 HStack(spacing: 10) {
                     Slider(value: binding, in: bounds) { held = $0 ? differs : nil }
-                        .frame(width: s.base == nil ? 140 : 115)
+                        .frame(width: s.base == nil ? 116 : 96)
                         .accessibilityLabel(s.label)
                         .accessibilityValue(label)
                     Text(label).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).frame(minWidth: 44, alignment: .trailing).fixedSize()
@@ -624,7 +624,7 @@ struct SlidingChoice: View {
     #if os(macOS)
     static let width: CGFloat = 200, height: CGFloat = 24
     #else
-    static let width: CGFloat = 204, height: CGFloat = 30
+    static let width: CGFloat = 176, height: CGFloat = 30
     #endif
 
     private var isKey: Bool {
@@ -685,7 +685,7 @@ struct SlidingChoice: View {
 
     private func labels(_ cell: CGFloat) -> some View {
         HStack(spacing: 0) {
-            ForEach(options, id: \.[0]) { Text($0[1]).font(.callout).lineLimit(1).frame(width: cell) }
+            ForEach(options, id: \.[0]) { Text($0[1]).font(.callout).lineLimit(1).minimumScaleFactor(0.7).frame(width: cell) }
         }
     }
 }

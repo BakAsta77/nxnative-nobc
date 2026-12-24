@@ -89,7 +89,7 @@ private struct IOSCloudSavesRow: View {
             }
             Spacer(minLength: 8)
             if folder.isEmpty {
-                Button("Choose Folder…", action: choose).disabled(checking)
+                Button("Choose Folder…", action: choose).lineLimit(1).minimumScaleFactor(0.85).disabled(checking)
             } else {
                 Menu("Change…") {
                     Button("Choose Another Folder…", action: choose)
@@ -143,7 +143,7 @@ private struct SwordHUDRow: View {
                 Text("Sword").tag("sword")
             }
             .pickerStyle(.segmented)
-            .fixedSize()
+            .frame(minWidth: 140, maxWidth: 170)
             .disabled(fixedByEnv)
         }
     }
@@ -249,7 +249,7 @@ private struct RoomCodeRow: View {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(mode == value ? Color.white : Color.white.opacity(0.55))
-                .frame(minWidth: 56, maxWidth: 64, minHeight: 32, maxHeight: 32)
+                .frame(minWidth: 52, maxWidth: 64, minHeight: 32, maxHeight: 32)
                 .background(Capsule().fill(mode == value ? theme.accent : Color.clear))
         }
         .buttonStyle(.plain)
@@ -296,7 +296,7 @@ private struct RoomCodeRow: View {
                         HStack(spacing: 6) {
                             if creating { ProgressView().controlSize(.small).tint(.white) }
                             Text(creating ? "Creating…" : (hostCode == nil ? "Generate Code" : "New Code"))
-                                .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                                .font(.system(size: 13, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12).frame(minHeight: 36, maxHeight: 36)
@@ -311,7 +311,7 @@ private struct RoomCodeRow: View {
                         .kerning(2)
                         .foregroundStyle(.white)
                         .textInputAutocapitalization(.characters).autocorrectionDisabled()
-                        .multilineTextAlignment(.center).frame(minWidth: 104, maxWidth: 128, minHeight: 36, maxHeight: 36)
+                        .multilineTextAlignment(.center).frame(minWidth: 96, maxWidth: 128, minHeight: 36, maxHeight: 36)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.4)))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
@@ -398,7 +398,7 @@ private struct LauncherView: View {
                     } else if geometry.size.width >= geometry.size.height {
                         playLandscape(geometry.size.width)
                     } else {
-                        playPortrait
+                        playPortrait(geometry.size.width)
                     }
                 }
             }
@@ -518,7 +518,7 @@ private struct LauncherView: View {
                 Rectangle().fill(theme.secondary).frame(width: 24, height: 2)
                 Text(theme.tagline)
                     .font(.system(size: 11, weight: .bold)).tracking(2.5)
-                    .foregroundStyle(theme.secondary).lineLimit(1)
+                    .foregroundStyle(theme.secondary).lineLimit(1).minimumScaleFactor(0.7)
             }
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
                 .font(.system(size: compact ? 32 : 36, weight: .heavy, design: .rounded))
@@ -528,10 +528,10 @@ private struct LauncherView: View {
                     .frame(width: 8, height: 8)
                 Text(roomEnabled ? "ONLINE ROOM ON" : "READY")
                     .font(.system(size: 11, weight: .bold)).tracking(1)
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.85)).lineLimit(1).minimumScaleFactor(0.8)
                 Text("•").foregroundStyle(.white.opacity(0.35))
                 Text("Version \((info("CFBundleShortVersionString") as? String) ?? "1.0")" + (theme.subtitle.isEmpty ? "" : "  •  " + theme.subtitle))
-                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1).minimumScaleFactor(0.75)
             }
             playButton(compact: compact).padding(.top, compact ? 4 : 8)
             if checking {
@@ -570,6 +570,7 @@ private struct LauncherView: View {
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 16)
             }
             .padding(compact ? 12 : 14)
             .frame(maxWidth: .infinity, minHeight: compact ? 60 : 72, alignment: .leading)
@@ -584,40 +585,62 @@ private struct LauncherView: View {
         }.buttonStyle(.plain)
     }
 
-    private var bottomCards: some View {
-        HStack(spacing: 12) {
-            bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: true)
-            bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: true)
+    // Two cards side by side, stacked when the width would truncate them
+    // (small portrait phones, narrow split view).
+    @ViewBuilder private func bottomCards(width: CGFloat, compact: Bool = true) -> some View {
+        if width < 370 {
+            VStack(spacing: 12) {
+                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact)
+                bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: compact)
+            }
+        } else {
+            HStack(spacing: 12) {
+                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact)
+                bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: compact)
+            }
         }
     }
 
     private func playLandscape(_ width: CGFloat) -> some View {
         // Scrollable so short landscape heights (incl. host-code row) can
         // never crop the title/cards off-screen; compact sizing fits a
-        // typical phone landscape height without scrolling.
+        // typical phone landscape height without scrolling. Below 700pt
+        // wide (small phones in landscape, split view) the hero and room
+        // panel stack full-width: side by side the room row (Host|Join +
+        // Generate Code) does not fit its share and overflows. Content is
+        // capped and centred so iPad landscape does not stretch the cards.
         ScrollView {
             VStack(spacing: 12) {
-                HStack(alignment: .bottom, spacing: 20) {
-                    heroTitle(compact: true).frame(width: min(340, width * 0.4), alignment: .leading)
-                    Spacer(minLength: 0)
-                    roomPanel.frame(width: min(368, width * 0.45))
+                if width < 700 {
+                    heroTitle(compact: true).frame(maxWidth: .infinity, alignment: .leading)
+                    roomPanel
+                } else {
+                    HStack(alignment: .bottom, spacing: 20) {
+                        heroTitle(compact: true).frame(width: min(340, width * 0.4), alignment: .leading)
+                        Spacer(minLength: 0)
+                        roomPanel.frame(width: min(368, width * 0.45))
+                    }
                 }
-                bottomCards
+                bottomCards(width: width)
             }
             .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 12)
+            .frame(maxWidth: 1128)
+            .frame(maxWidth: .infinity)
         }
     }
 
-    private var playPortrait: some View {
+    private func playPortrait(_ width: CGFloat) -> some View {
+        // Capped and centred like Settings (760pt) so iPad portrait does
+        // not stretch the room panel/cards edge to edge.
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 heroTitle()
                 roomPanel
-                HStack(spacing: 12) {
-                    bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer")
-                    bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods")
-                }
-            }.padding(.horizontal, 20).padding(.vertical, 16)
+                bottomCards(width: width, compact: false)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 16)
+            .frame(maxWidth: 800)
+            .frame(maxWidth: .infinity)
         }
     }
 

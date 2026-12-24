@@ -212,9 +212,9 @@ struct AccountUserRow: View {
                 }
                 #endif
             } label: {
-                Text(activeLabel)
+                Text(activeLabel).lineLimit(1).truncationMode(.tail)
             }
-            .fixedSize()
+            .frame(maxWidth: 160, alignment: .trailing)
             .disabled(fixedEnv != nil || checking)
         }
         .onAppear(perform: reload)
