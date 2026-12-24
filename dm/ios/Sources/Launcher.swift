@@ -410,6 +410,7 @@ private struct LauncherView: View {
     @State private var roomCode = RoomCodeRow.savedCode
     @State private var tab = "play"
     @State private var card = "multiplayer"
+    @State private var heroGlow = false   // slow Zacian glow pulse (transform/opacity only)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let theme = LauncherTheme.current
 
@@ -516,7 +517,13 @@ private struct LauncherView: View {
     // never zoomed or cropped — anchored trailing in landscape and top in
     // portrait, feathered into the wash with a radial mask (no hard edge,
     // no blur/material/shadow, so no scroll lag). Panels and cards share
-    // one glass treatment with hairline edges.
+    // one glass treatment with hairline edges. The hero art breathes very
+    // slowly: an accent glow behind it pulses while the art drifts a few
+    // points and scales 1.5%. Only transforms and opacity animate (GPU
+    // composited, no layout, no blur/shadow redraw), the background sits
+    // outside the scroll content, and Reduce Motion keeps it still. The
+    // 96% sizing leaves headroom, so the scale/drift can never crop the
+    // art on any aspect.
     private func heroBackground(size: CGSize) -> some View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
@@ -524,6 +531,19 @@ private struct LauncherView: View {
             if theme.heroArt, let icon = LauncherArt.icon {
                 let side = min(size.width, size.height) * 0.96
                 let landscape = size.width >= size.height
+                let center = CGPoint(x: landscape ? size.width - side / 2 : size.width / 2,
+                                     y: landscape ? size.height / 2 : side / 2 + 24)
+                Circle()
+                    .fill(RadialGradient(colors: [theme.accent.opacity(0.38),
+                                                  theme.secondary.opacity(0.14), .clear],
+                                         center: .center,
+                                         startRadius: 0, endRadius: side * 0.5))
+                    .frame(width: side, height: side)
+                    .scaleEffect(heroGlow ? 1.08 : 0.96)
+                    .opacity((tab == "settings" ? 0.45 : 0.85) * (heroGlow ? 1 : 0.55))
+                    .position(center)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 Image(uiImage: icon)
                     .resizable()
                     .interpolation(.high)
@@ -532,8 +552,9 @@ private struct LauncherView: View {
                                          center: .center,
                                          startRadius: side * 0.18, endRadius: side * 0.52))
                     .opacity(tab == "settings" ? 0.30 : 0.55)
-                    .position(x: landscape ? size.width - side / 2 : size.width / 2,
-                              y: landscape ? size.height / 2 : side / 2 + 24)
+                    .scaleEffect(heroGlow ? 1.015 : 1)
+                    .offset(y: heroGlow ? -3 : 0)
+                    .position(center)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -543,7 +564,14 @@ private struct LauncherView: View {
                 .init(color: .clear, location: 0.62),
                 .init(color: .black.opacity(0.62), location: 1),
             ], startPoint: .top, endPoint: .bottom)
-        }.ignoresSafeArea()
+        }
+        .ignoresSafeArea()
+        .onAppear {
+            guard theme.heroArt, !reduceMotion, !heroGlow else { return }
+            withAnimation(.easeInOut(duration: 4).repeatForever(autoreverses: true)) {
+                heroGlow = true
+            }
+        }
     }
 
     private var topBar: some View {
