@@ -83,7 +83,7 @@ struct Box<Rows: View>: View {
             Group(subviews: rows) { subviews in
                 ForEach(Array(subviews.enumerated()), id: \.element.id) { i, row in
                     if i > 0 { Divider().padding(.horizontal, 10) }
-                    row.padding(.horizontal, inset ? 10 : 0).padding(.vertical, inset ? 8 : 0).frame(minHeight: inset ? 40 : 0)
+                    row.padding(.horizontal, inset ? 14 : 0).padding(.vertical, inset ? 10 : 0).frame(minHeight: inset ? 48 : 0)
                 }
             }
         }
@@ -94,10 +94,12 @@ struct Box<Rows: View>: View {
             let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
             // Near-opaque solid fill, no material blur/shadow: settings scroll
             // stays smooth and hero art cannot ghost through the rows.
-            shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.97))
+            shape.fill(LinearGradient(colors: [Color(red: 0.03, green: 0.10, blue: 0.13).opacity(0.98),
+                                               Color(red: 0.01, green: 0.04, blue: 0.09).opacity(0.98)],
+                                      startPoint: .topLeading, endPoint: .bottomTrailing))
         }
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+            .strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
         #endif
     }
 }
@@ -110,8 +112,12 @@ struct RowLabel<Lines: View>: View {
     @ViewBuilder let lines: Lines
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            RowSymbol(name: icon).foregroundStyle(changed ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary)).frame(width: 20)
+        HStack(alignment: .center, spacing: 12) {
+            RowSymbol(name: icon).foregroundStyle(changed ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .frame(width: 32, height: 32)
+                #if !os(macOS)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.07)))
+                #endif
                 #if os(macOS)
                 .help(changed ? changedHelp : "")
                 #endif
@@ -295,7 +301,7 @@ struct SettingLine: View, Equatable {
         HStack(spacing: 12) {
             RowLabel(icon: Symbols.rows[s.env] ?? "gearshape", changed: changed, changedHelp: "Changed. Tested default: \(defaultLabel)") {
                 HStack(spacing: 6) {
-                    Text(s.label).opacity(fixedBy == nil ? 1 : 0.5)
+                    Text(s.label).opacity(fixedBy == nil ? 1 : 0.78)
                     if !s.note.isEmpty { InfoButton(title: s.label, text: s.note) }
                     if changed, resets {
                         Button("Reset") { set(s.def) }
@@ -625,7 +631,7 @@ struct SlidingChoice: View {
     #if os(macOS)
     static let width: CGFloat = 200, height: CGFloat = 24
     #else
-    static let width: CGFloat = 176, height: CGFloat = 30
+    static let width: CGFloat = 184, height: CGFloat = 36
     #endif
 
     private var isKey: Bool {
@@ -646,7 +652,7 @@ struct SlidingChoice: View {
             .offset(x: (CGFloat(at) - CGFloat(count - 1) / 2) * cell)
         let hitBounds = CGRect(x: -16, y: -24, width: Self.width + 32, height: Self.height + 48)
         ZStack {
-            RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.08))
+            RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.10))
             if !options.isEmpty {
                 thumb.foregroundStyle(key ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.primary.opacity(0.18)))
                 labels(cell).foregroundStyle(.primary)

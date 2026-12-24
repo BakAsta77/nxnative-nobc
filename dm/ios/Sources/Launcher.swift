@@ -146,19 +146,15 @@ private extension View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let theme = LauncherTheme.current
         return background {
-            shape.fill(LinearGradient(colors: [theme.washTop.opacity(0.92),
-                                               theme.washBottom.opacity(0.94)],
+            shape.fill(LinearGradient(colors: [theme.washTop.opacity(0.96),
+                                               theme.washBottom.opacity(0.97)],
                                       startPoint: .topLeading, endPoint: .bottomTrailing))
         }
-        .overlay(shape.strokeBorder(LinearGradient(colors: [theme.secondary.opacity(0.55),
-                                                            Color.white.opacity(0.14),
-                                                            theme.accent.opacity(0.35)],
+        .overlay(shape.strokeBorder(LinearGradient(colors: [theme.secondary.opacity(0.38),
+                                                            Color.white.opacity(0.10),
+                                                            theme.accent.opacity(0.22)],
                                                    startPoint: .topLeading, endPoint: .bottomTrailing),
                                     lineWidth: 1))
-        .overlay(alignment: .top) {
-            Capsule().fill(Color.white.opacity(0.35))
-                .frame(width: 44, height: 2).padding(.top, 1)
-        }
     }
 }
 
@@ -372,6 +368,7 @@ private struct RoomCodeRow: View {
 
     private var subtitle: String {
         if fixedByEnv { return "Set by env.txt (DM_ROOM)" }
+        if !enabled { return "Turn on to host or join" }
         if mode == "host" {
             if hostCode != nil { return "Share the code, then Play within 60s" }
             return createFailed ? "Could not create room — try again" : "Generate a code and share it"
@@ -387,11 +384,11 @@ private struct RoomCodeRow: View {
                     .font(.system(size: 12, weight: .bold))
                 Text(title).font(.system(size: 14, weight: .bold))
             }
-            .foregroundStyle(selected ? (value == "host" ? Color(red: 0.02, green: 0.16, blue: 0.05) : Color.white)
-                                      : Color.white.opacity(0.6))
-            .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+            .foregroundStyle(selected && enabled ? (value == "host" ? Color(red: 0.02, green: 0.16, blue: 0.05) : Color.white)
+                                      : Color.white.opacity(0.55))
+            .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? (value == "host"
+                .fill(selected && enabled ? (value == "host"
                     ? LinearGradient(colors: [Color(red: 0.65, green: 1, blue: 0.55), theme.secondary],
                                      startPoint: .top, endPoint: .bottom)
                     : LinearGradient(colors: [theme.accent, theme.washTop],
@@ -428,7 +425,7 @@ private struct RoomCodeRow: View {
                         .font(.system(size: 10, weight: .bold)).tracking(1)
                         .foregroundStyle(enabled ? Color.green : Color.white.opacity(0.5))
                 }
-                Toggle("", isOn: $enabled).labelsHidden().disabled(fixedByEnv).tint(theme.accent)
+                Toggle("", isOn: $enabled).labelsHidden().disabled(fixedByEnv).tint(theme.secondary)
             }
             HStack(spacing: 8) {
                 segment("Host", "host")
@@ -459,15 +456,16 @@ private struct RoomCodeRow: View {
                     .disabled(fixedByEnv || creating)
                     .opacity(fixedByEnv || creating ? 0.5 : 1)
                 } else {
-                    TextField("CODE", text: $code)
+                    TextField("CODE", text: $code,
+                              prompt: Text("6-LETTER CODE").foregroundStyle(Color.white.opacity(0.35)))
                         .font(.system(size: 17, weight: .semibold, design: .monospaced))
                         .kerning(2)
                         .foregroundStyle(.white)
                         .textInputAutocapitalization(.characters).autocorrectionDisabled()
                         .multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.4)))
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.08)))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                            .strokeBorder(enabled ? theme.accent.opacity(0.55) : Color.white.opacity(0.12), lineWidth: 1))
                         .disabled(fixedByEnv || !enabled)
                         .opacity(enabled ? 1 : 0.45)
                         .onChange(of: code) { _, v in
@@ -662,10 +660,10 @@ private struct LauncherView: View {
                 // rows stay readable; scrims below keep text legible.
                 LauncherGIFBackground(animated: animationOn && !reduceMotion)
                     .frame(width: size.width, height: size.height)
-                    .opacity(tab == "settings" ? 0.30 : 0.92)
+                    .opacity(tab == "settings" ? 0.16 : 0.78)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
-                LinearGradient(colors: [theme.washBottom.opacity(0.72), .clear],
+                LinearGradient(colors: [theme.washBottom.opacity(0.88), theme.washBottom.opacity(0.35), .clear],
                                startPoint: .leading, endPoint: .trailing)
                     .allowsHitTesting(false)
                 Circle()
@@ -681,10 +679,10 @@ private struct LauncherView: View {
                     .accessibilityHidden(true)
             }
             LinearGradient(stops: [
-                .init(color: .black.opacity(0.35), location: 0),
-                .init(color: .clear, location: 0.3),
-                .init(color: .clear, location: 0.62),
-                .init(color: .black.opacity(0.62), location: 1),
+                .init(color: .black.opacity(0.45), location: 0),
+                .init(color: .clear, location: 0.28),
+                .init(color: .black.opacity(0.18), location: 0.62),
+                .init(color: .black.opacity(0.72), location: 1),
             ], startPoint: .top, endPoint: .bottom)
         }
         .ignoresSafeArea()
@@ -748,7 +746,7 @@ private struct LauncherView: View {
                                                 startPoint: .leading, endPoint: .trailing))
                     .frame(width: 28, height: 2)
                 Text(theme.tagline)
-                    .font(.system(size: 11, weight: .bold)).tracking(3)
+                    .font(.system(size: 11, weight: .bold)).tracking(2)
                     .foregroundStyle(Color(red: 0.70, green: 1, blue: 0.78)).lineLimit(1).minimumScaleFactor(0.65)
                 Rectangle().fill(LinearGradient(colors: [theme.secondary, .clear],
                                                 startPoint: .leading, endPoint: .trailing))
@@ -756,7 +754,7 @@ private struct LauncherView: View {
             }
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
                 .font(.system(size: compact ? 40 : 46, weight: .heavy, design: .rounded)).italic()
-                .foregroundStyle(LinearGradient(colors: [.white, Color(red: 0.65, green: 0.95, blue: 1), theme.secondary],
+                .foregroundStyle(LinearGradient(colors: [.white, .white, Color(red: 0.72, green: 0.97, blue: 1)],
                                                 startPoint: .top, endPoint: .bottom))
                 .lineLimit(1).minimumScaleFactor(0.55)
             HStack(spacing: 8) {
@@ -790,34 +788,33 @@ private struct LauncherView: View {
             if value == "mods" { showingMods = true }
             if value == "cheats" { showingCheats = true }
         } label: {
-            VStack(alignment: .leading, spacing: compact ? 4 : 6) {
+            HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: compact ? 22 : 26, weight: .semibold))
-                    .foregroundStyle(LinearGradient(colors: [Color(red: 0.65, green: 0.85, blue: 1), theme.accent],
-                                                    startPoint: .top, endPoint: .bottom))
-                    .frame(height: compact ? 26 : 32)
-                Text(title.uppercased())
-                    .font(.system(size: compact ? 13 : 15, weight: .heavy, design: .rounded)).tracking(0.5)
-                    .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.7)
-                Text(sub)
-                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.62))
-                    .lineLimit(1).minimumScaleFactor(0.75)
-            }
-            .frame(maxWidth: .infinity, minHeight: compact ? 76 : 96, alignment: .leading)
-            .padding(.horizontal, 14).padding(.vertical, compact ? 10 : 12)
-            .launcherGlass(radius: 14)
-            .overlay(alignment: .bottomTrailing) {
-                HStack(spacing: 0) {
-                    Rectangle().fill(theme.secondary.opacity(0.9)).frame(width: 26, height: 3)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .heavy)).foregroundStyle(theme.secondary)
-                        .padding(.leading, 4)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 44, height: 44)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.08)))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title.uppercased())
+                        .font(.system(size: 14, weight: .heavy, design: .rounded)).tracking(0.5)
+                        .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.7)
+                    Text(sub)
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(1).minimumScaleFactor(0.75)
                 }
-                .padding(.trailing, 10).padding(.bottom, 10)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.45))
             }
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(card == value ? theme.secondary.opacity(0.85) : Color.clear, lineWidth: 1.5))
+            .frame(maxWidth: .infinity, minHeight: compact ? 68 : 76, alignment: .leading)
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .launcherGlass(radius: 16)
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(card == value ? theme.secondary.opacity(0.7) : Color.clear, lineWidth: 1.5))
         }.buttonStyle(LauncherPressStyle())
+        .accessibilityLabel(title)
     }
 
     // Two cards side by side, stacked when the width would truncate them
@@ -902,11 +899,6 @@ private struct LauncherView: View {
 
     private var mainPage: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("SETTINGS").font(.system(size: 20, weight: .heavy, design: .rounded)).italic().tracking(1).foregroundStyle(.white)
-                Spacer()
-            }
-            .padding(.horizontal, 20).padding(.vertical, 12)
             ScrollView {
                 VStack(spacing: 12) {
                     Box(inset: false) {
@@ -974,6 +966,8 @@ private struct LauncherView: View {
     @ViewBuilder func playButton(compact: Bool = false) -> some View {
         Button(action: start) {
             HStack(spacing: 12) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 20, weight: .heavy)).foregroundStyle(.white)
                 Text(checking ? "CHECKING…" : "PLAY")
                     .font(.system(size: compact ? 26 : 30, weight: .heavy, design: .rounded)).italic().tracking(3)
                     .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
@@ -986,16 +980,13 @@ private struct LauncherView: View {
                 }
             }
             .padding(.horizontal, 20)
-            .frame(maxWidth: 340, minHeight: compact ? 56 : 64, maxHeight: compact ? 56 : 64)
+            .frame(maxWidth: 320, minHeight: compact ? 58 : 64, maxHeight: compact ? 58 : 64)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(LinearGradient(
                 colors: [Color(red: 0.02, green: 0.55, blue: 0.85), theme.accent, Color(red: 0.02, green: 0.35, blue: 0.30)],
                 startPoint: .topLeading, endPoint: .bottomTrailing)))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(LinearGradient(colors: [Color(red: 0.65, green: 1, blue: 0.55), theme.secondary],
                                              startPoint: .top, endPoint: .bottom), lineWidth: 2))
-            .overlay(alignment: .top) {
-                Capsule().fill(Color.white.opacity(0.5)).frame(width: 72, height: 2).padding(.top, 2)
-            }
         }.buttonStyle(LauncherPressStyle()).disabled(checking).opacity(checking ? 0.7 : 1)
         if checking {
             HStack(spacing: 8) {
