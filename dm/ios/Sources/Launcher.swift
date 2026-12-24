@@ -758,7 +758,7 @@ private struct LauncherView: View {
                     .font(.system(size: 15, weight: .bold)).foregroundStyle(.white.opacity(0.8))
             }
             .padding(.horizontal, 16)
-            .frame(maxWidth: 320, height: 56)
+            .frame(maxWidth: 320, minHeight: 56, maxHeight: 56)
             .background(Capsule().fill(LinearGradient(
                 colors: [theme.accent.opacity(0.85), theme.accent, theme.washTop],
                 startPoint: .leading, endPoint: .trailing)))
