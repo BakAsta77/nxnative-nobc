@@ -8,7 +8,7 @@ var gameMenuModel: LauncherModel?   // the settings screen's model (Launcher.swi
 
 // Front ends supply DM_GAME_MENU_TEXT in this order. Keep each position stable for older front ends.
 enum GameMenuText: Int, CaseIterable {
-    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls, editTouchControls, quitGame
+    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls, editTouchControls, quitGame, cheats
 
     var english: String {
         switch self {
@@ -20,6 +20,7 @@ enum GameMenuText: Int, CaseIterable {
         case .touchControls: return "Touch controls"
         case .editTouchControls: return "Edit Touch Controls"
         case .quitGame: return "Quit Game"
+        case .cheats: return "Cheats"
         }
     }
 
@@ -44,7 +45,7 @@ private func gameMenuItems() -> [UIMenuElement] {
     var controls: [UIMenuElement] = []
     if dm_pad_tap_offered() {
         let tapOn = dm_pad_tap()
-        controls.append(UIAction(title: GameMenuText.tap.text, state: tapOn ? .on : .off) { _ in dm_pad_tap_set(!tapOn) })
+        controls.append(UIAction(title: GameMenuText.tap.text, image: UIImage(systemName: "hand.tap"), state: tapOn ? .on : .off) { _ in dm_pad_tap_set(!tapOn) })
     }
     if dm_pad_custom_offered() { controls.append(touchControlsMenu()) }
     if dm_touch_edit_offered() {   // touch controls on screen: move, resize and fade the controls (DmGamepad.m)
@@ -77,11 +78,71 @@ private func gameMenuItems() -> [UIMenuElement] {
     // First, above the layout and the settings: it is the one mid-game action a player reaches for often
     let shot = UIAction(title: GameMenuText.screenshot.text, image: UIImage(systemName: "camera")) { _ in front_screenshot_take() }
     items.insert(UIMenu(options: .displayInline, children: [shot]), at: 0)
+    // Cheats live, right under the screenshot: toggles apply to the running game at once (hle_cheats.c), no relaunch.
+    // Sword always shows it (Play writes its cheat file first); other games only when a cheat file is loaded.
+    if SwordCheats.isSword || dm_cheats_found() != 0 {
+        items.insert(UIMenu(options: .displayInline, children: [cheatsMenu()]), at: 1)
+    }
     // Last, away from the everyday rows: confirms first, then the game is asked to flush its save before the app closes (front_ios.m)
     let quit = UIAction(title: GameMenuText.quitGame.text, image: UIImage(systemName: "power"), attributes: .destructive) { _ in front_quit_game() }
     quit.subtitle = "Save in-game first"
     items.append(UIMenu(options: .displayInline, children: [quit]))
     return items
+}
+
+/// The Cheats submenu: the engine's loaded rows (catalogue + imported .txt cheats), toggled live.
+/// A toggle also updates the launcher's saved state, so the next Play does not undo it.
+private func cheatsMenu() -> UIMenu {
+    let masterOn = dm_cheats_master() != 0
+    var rows: [UIMenuElement] = []
+    let master = UIAction(title: "Cheats On", image: UIImage(systemName: "sparkles"),
+                          state: masterOn ? .on : .off) { _ in dm_cheats_master_set(masterOn ? 0 : 1) }
+    master.subtitle = masterOn ? "Tap a cheat to switch it live" : "All cheats paused"
+    rows.append(master)
+    var onCount = 0
+    var cheatRows: [UIMenuElement] = []
+    for i in 0..<Int(dm_cheats_ncheats()) {
+        let flags = dm_cheat_flags_at(Int32(i))
+        if flags & (16 | 2 | 4) != 0 { continue }   // off half of a pair, section markers: no row of their own
+        let name = String(cString: dm_cheat_name_at(Int32(i)))
+        let kind = dm_cheat_kind_at(Int32(i))
+        let on = kind == 1 || (kind == 0 && dm_cheat_on_at(Int32(i)) != 0)
+        if on && kind == 0 { onCount += 1 }
+        let why = String(cString: dm_cheat_why_at(Int32(i)))
+        let detail = SwordCheats.catalogue.first { $0.name == name }?.detail
+        let subtitle = kind == 1 ? "Master code, always on"
+            : !why.isEmpty ? why.trimmingCharacters(in: .whitespaces)
+            : flags & 32 != 0 ? "Apply once"
+            : detail
+        if kind == 0 {
+            let index = Int32(i)
+            let action = UIAction(title: name, state: on ? .on : .off) { _ in
+                dm_cheat_toggle(index)
+                SwordCheats.noteEngineToggle(name: name, on: dm_cheat_on_at(index) != 0)
+            }
+            action.subtitle = subtitle
+            cheatRows.append(action)
+        } else {
+            let action = UIAction(title: name, attributes: .disabled, state: on ? .on : .off) { _ in }
+            action.subtitle = subtitle
+            cheatRows.append(action)
+        }
+    }
+    if cheatRows.isEmpty {
+        let none = UIAction(title: "No cheats loaded", attributes: .disabled) { _ in }
+        none.subtitle = "Import a .txt in the launcher Cheats card"
+        cheatRows.append(none)
+    }
+    rows.append(UIMenu(options: .displayInline, children: cheatRows))
+    let subtitle = !masterOn ? "Off" : onCount == 0 ? "None on" : "\(onCount) on"
+    return UIMenu(title: GameMenuText.cheats.text, subtitle: subtitle,
+                  image: UIImage(systemName: "sparkles"), children: rows)
+}
+
+/// A setting row's SF Symbol (LauncherRow.swift Symbols), nil for the drawn ones the menu cannot use.
+private func menuIcon(_ env: String) -> UIImage? {
+    guard let name = Symbols.rows[env], Symbols.drawn[name] == nil else { return nil }
+    return UIImage(systemName: name)
 }
 
 private func touchControlsMenu() -> UIMenu {
@@ -110,7 +171,7 @@ private func touchControlsMenu() -> UIMenu {
             UIAction(title: "Reset", attributes: .destructive) { _ in dm_pad_custom_reset() }
         ]))
     }
-    return UIMenu(title: GameMenuText.touchControls.text, children: groups)
+    return UIMenu(title: GameMenuText.touchControls.text, image: UIImage(systemName: "gamecontroller"), children: groups)
 }
 
 private func gameMenuRow(_ m: LauncherModel, _ s: Setting) -> UIMenuElement {
@@ -118,14 +179,14 @@ private func gameMenuRow(_ m: LauncherModel, _ s: Setting) -> UIMenuElement {
     let attributes: UIMenuElement.Attributes = fixed ? .disabled : []
     func pick(_ v: String) { m.choose(s, v); _ = dm_setting_live(s.env, v) }
     if s.kind == "toggle" {
-        let a = UIAction(title: s.label, attributes: attributes, state: now == s.onValue ? .on : .off) { _ in pick(now == s.onValue ? s.offValue : s.onValue) }
+        let a = UIAction(title: s.label, image: menuIcon(s.env), attributes: attributes, state: now == s.onValue ? .on : .off) { _ in pick(now == s.onValue ? s.offValue : s.onValue) }
         if fixed { a.subtitle = GameMenuText.fixedSetting.text }
         return a
     }
     let options = offeredOptions(s, current: now)
     let current = options.first { $0[0] == now }?[1] ?? now
     let actions = options.map { o in UIAction(title: o[1], attributes: attributes, state: o[0] == now ? .on : .off) { _ in pick(o[0]) } }
-    return UIMenu(title: s.label, subtitle: fixed ? "\(current) · \(GameMenuText.fixedSetting.text)" : nil, options: .singleSelection, children: actions)
+    return UIMenu(title: s.label, subtitle: fixed ? "\(current) · \(GameMenuText.fixedSetting.text)" : nil, image: menuIcon(s.env), options: .singleSelection, children: actions)
 }
 
 private func gameMenuRange(_ m: LauncherModel, _ s: Setting) -> UIMenuElement? {
@@ -133,7 +194,7 @@ private func gameMenuRange(_ m: LauncherModel, _ s: Setting) -> UIMenuElement? {
     let now = m.values[s.env] ?? s.def
     if m.fixed.contains(s.env) {
         let label = s.validRangeValue(now).map { m.rangeLabel(s, $0) } ?? now
-        let action = UIAction(title: s.label, attributes: .disabled) { _ in }
+        let action = UIAction(title: s.label, image: menuIcon(s.env), attributes: .disabled) { _ in }
         action.subtitle = "\(label) · \(GameMenuText.fixedSetting.text)"
         return action
     }
@@ -149,5 +210,5 @@ private func gameMenuRange(_ m: LauncherModel, _ s: Setting) -> UIMenuElement? {
             _ = dm_setting_live(s.env, value)
         }
     }
-    return UIMenu(title: s.label, options: .singleSelection, children: actions)
+    return UIMenu(title: s.label, image: menuIcon(s.env), options: .singleSelection, children: actions)
 }

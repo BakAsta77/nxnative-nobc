@@ -14,9 +14,10 @@ import UniformTypeIdentifiers
 /// (Sword/Shield share them); region 1 (heap), not the 041F main form some
 /// sites list, which this host refuses as past the game image.
 ///
-/// Players can also paste or import their own codes from the internet
-/// (Atmosphère format: an optional [Name] header, then lines of 8-digit
-/// hex words). Pasted codes are validated the way the engine parses them
+/// Players can also import their own codes as a .txt file (Atmosphère
+/// format: an optional [Name] header, then lines of 8-digit hex words;
+/// import only, no paste box, Banana's call). Imported codes are
+/// validated the way the engine parses them
 /// (whole hex words only; a line mixing words with prose would break the
 /// cheat there), saved in UserDefaults, and written into the same cheat
 /// file with their own toggles. A code that writes outside the heap is
@@ -46,7 +47,7 @@ enum SwordCheats {
               code: "04100000 45067DA4 01F38032"),
     ]
 
-    /// A cheat the player pasted or imported themselves.
+    /// A cheat the player imported themselves.
     struct CustomCheat: Codable, Identifiable {
         var id: UUID
         var name: String
@@ -93,7 +94,7 @@ enum SwordCheats {
         apply()
     }
 
-    // MARK: - Parsing pasted / imported codes
+    // MARK: - Parsing imported codes
 
     struct ParsedCheat {
         let name: String
@@ -109,7 +110,7 @@ enum SwordCheats {
         var errorDescription: String? {
             switch self {
             case .empty:
-                return "No cheat code found. Paste lines like 04100000 45072DF4 000F423F, with or without a [Name] header."
+                return "No cheat code found in that file. It needs lines like 04100000 45072DF4 000F423F, with or without a [Name] header."
             case .line(let n, let token):
                 return "Line \(n): \"\(token)\" is not a whole 8-digit hex word. Check for typos or extra text on that line."
             case .noCode(let name):
@@ -274,6 +275,20 @@ enum SwordCheats {
         apply()
     }
 
+    /// The in-game menu toggled a cheat live in the engine (which rewrote
+    /// <build>.enabled itself): mirror it into the launcher's saved state
+    /// without apply(), so the next Play keeps the in-game choice.
+    static func noteEngineToggle(name: String, on: Bool) {
+        if let cheat = catalogue.first(where: { $0.name == name }) {
+            UserDefaults.standard.set(on, forKey: "launcher.cheat.\(cheat.id)")
+            return
+        }
+        var custom = customCheats
+        guard let i = custom.firstIndex(where: { $0.name == name }) else { return }
+        custom[i].enabled = on
+        customCheats = custom
+    }
+
     private static var folder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("cheats", isDirectory: true)
@@ -314,16 +329,22 @@ enum SwordCheats {
     }
 }
 
+/// The launcher Cheats sheet, themed to the GIF launcher (cyan/green on
+/// deep teal-navy glass, no blur over the animated background): built-in
+/// toggles, imported .txt cheats with their own toggles, import only.
+/// The same cheats toggle live in-game from the menu (GameMenu.swift).
 struct CheatManagerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var refresh = 0
     @State private var customFile = false
     @State private var custom: [SwordCheats.CustomCheat] = SwordCheats.customCheats
-    @State private var newName = ""
-    @State private var newCode = ""
     @State private var message: String? = nil
     @State private var messageIsError = false
     @State private var importing = false
+
+    private let accent = Color(red: 0.35, green: 0.95, blue: 0.55)
+    private let cyan = Color(red: 0.35, green: 0.85, blue: 1.0)
+    private let panel = Color(red: 0.03, green: 0.10, blue: 0.13).opacity(0.92)
 
     private func reload() {
         custom = SwordCheats.customCheats
@@ -331,9 +352,9 @@ struct CheatManagerView: View {
         refresh += 1
     }
 
-    private func savePasted() {
-        let fallback = newName.trimmingCharacters(in: .whitespaces).isEmpty ? "Custom Cheat" : newName
-        switch SwordCheats.parse(newCode, defaultName: fallback) {
+    private func importText(_ text: String, fileName: String) {
+        let fallback = (fileName as NSString).deletingPathExtension
+        switch SwordCheats.parse(text, defaultName: fallback.isEmpty ? "Custom Cheat" : fallback) {
         case .failure(let error):
             message = error.localizedDescription
             messageIsError = true
@@ -344,9 +365,7 @@ struct CheatManagerView: View {
                 messageIsError = true
                 return
             }
-            newName = ""
-            newCode = ""
-            var text = "Saved \(added) cheat\(added == 1 ? "" : "s"), switched on. Applies when you press Play."
+            var text = "Imported \(added) cheat\(added == 1 ? "" : "s") from \(fileName), switched on. Applies on Play, and live in-game from the menu."
             if added < parsed.count {
                 text += " \(parsed.count - added) skipped: list full."
             }
@@ -359,9 +378,30 @@ struct CheatManagerView: View {
         }
     }
 
+    private func rowIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(cyan)
+            .frame(width: 36, height: 36)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            .accessibilityHidden(true)
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    HStack(spacing: 12) {
+                        rowIcon("sparkles")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Cheat Codes").font(.headline)
+                            Text("Toggle here or live in-game from the menu.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .listRowBackground(panel)
+                }
+
                 Section {
                     ForEach(SwordCheats.catalogue) { cheat in
                         Toggle(isOn: Binding(
@@ -371,97 +411,124 @@ struct CheatManagerView: View {
                                 reload()
                             }
                         )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(cheat.name)
-                                Text(cheat.detail).font(.footnote).foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                rowIcon(cheat.id == "money" ? "banknote" : cheat.id == "watts" ? "bolt.fill" : "pills.fill")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(cheat.name).fontWeight(.semibold)
+                                    Text(cheat.detail).font(.footnote).foregroundStyle(.secondary)
+                                }
                             }
                         }
+                        .tint(accent)
+                        .frame(minHeight: 44)
+                        .listRowBackground(panel)
                     }
                 } header: {
-                    Text("Cheat Codes")
+                    Text("Built-in")
                 } footer: {
-                    Text("Changes apply when you press Play. Back up your save first and consider turning autosave off in-game while testing. Shiny / EXP / catch-rate codes patch game code, which iPhone signed apps cannot do, so only data cheats are listed.")
+                    Text("Back up your save first and consider turning autosave off in-game while testing. Shiny / EXP / catch-rate codes patch game code, which iPhone signed apps cannot do, so only data cheats are listed.")
                 }
 
-                if !custom.isEmpty {
-                    Section {
-                        ForEach(custom) { cheat in
-                            Toggle(isOn: Binding(
-                                get: { cheat.enabled },
-                                set: { on in
-                                    SwordCheats.setCustomOn(cheat.id, on)
-                                    reload()
-                                }
-                            )) {
+                Section {
+                    if custom.isEmpty {
+                        HStack(spacing: 12) {
+                            rowIcon("doc.text")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("No imported cheats yet").fontWeight(.semibold)
+                                Text("Import a .txt cheat file below.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                        .listRowBackground(panel)
+                    }
+                    ForEach(custom) { cheat in
+                        Toggle(isOn: Binding(
+                            get: { cheat.enabled },
+                            set: { on in
+                                SwordCheats.setCustomOn(cheat.id, on)
+                                reload()
+                            }
+                        )) {
+                            HStack(spacing: 12) {
+                                rowIcon("doc.text.fill")
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(cheat.name)
+                                    Text(cheat.name).fontWeight(.semibold)
                                     Text("\(cheat.code.components(separatedBy: "\n").count) code line(s) — swipe to delete")
                                         .font(.footnote).foregroundStyle(.secondary)
                                 }
                             }
                         }
-                        .onDelete { offsets in
-                            for i in offsets { SwordCheats.deleteCustom(custom[i].id) }
-                            reload()
-                        }
-                    } header: {
-                        Text("Your Cheats")
+                        .tint(accent)
+                        .frame(minHeight: 44)
+                        .listRowBackground(panel)
                     }
+                    .onDelete { offsets in
+                        for i in offsets { SwordCheats.deleteCustom(custom[i].id) }
+                        reload()
+                    }
+                } header: {
+                    Text("Your Cheats")
                 }
 
                 Section {
-                    TextField("Name (optional if the code has [Name])", text: $newName)
-                        .autocorrectionDisabled()
-                    TextEditor(text: $newCode)
-                        .font(.system(.footnote, design: .monospaced))
-                        .frame(minHeight: 110)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.characters)
-                    HStack {
-                        Button("Paste") {
-                            if let clip = UIPasteboard.general.string, !clip.isEmpty {
-                                newCode = clip
-                                message = nil
-                            } else {
-                                message = "Clipboard is empty. Copy a cheat code first, then tap Paste."
-                                messageIsError = true
+                    Button {
+                        importing = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "square.and.arrow.down.fill")
+                                .font(.system(size: 17, weight: .semibold))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Import .txt").fontWeight(.bold)
+                                Text("Atmosphère cheat file, e.g. A3B75BCD3311385A.txt")
+                                    .font(.footnote).opacity(0.85)
                             }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.footnote.weight(.bold)).opacity(0.7)
                         }
-                        Spacer()
-                        Button("Import .txt") { importing = true }
-                        Spacer()
-                        Button("Save Cheat") { savePasted() }
-                            .disabled(newCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            .fontWeight(.semibold)
+                        .foregroundStyle(Color.black.opacity(0.85))
+                        .padding(.vertical, 6)
                     }
+                    .frame(minHeight: 52)
+                    .listRowBackground(LinearGradient(colors: [cyan, accent],
+                                                       startPoint: .leading, endPoint: .trailing))
+                    .accessibilityLabel("Import cheat text file")
                     if let message {
                         Text(message)
                             .font(.footnote)
                             .foregroundStyle(messageIsError ? Color.red : Color.secondary)
+                            .listRowBackground(panel)
                     }
                 } header: {
                     Text("Add Your Own")
                 } footer: {
-                    Text("Paste a code you found online, e.g. [Max Money] then 04100000 45072DF4 000F423F. One paste can hold several [Name] cheats; each gets its own toggle. Codes must match Sword 1.3.2 — a code for another version can crash the game or corrupt a save, so back up first.")
+                    Text("One .txt can hold several [Name] cheats; each gets its own toggle. Codes must match Sword 1.3.2 — a code for another version can crash the game or corrupt a save, so back up first.")
                 }
 
                 if customFile {
                     Section {
                         Text("A custom cheat file is in Documents/cheats, so these toggles were not written over it.")
                             .foregroundStyle(.secondary)
+                            .listRowBackground(panel)
                     }
                 }
                 Section {
                     Button("Turn All Cheats Off", role: .destructive) {
                         SwordCheats.allOff()
                         reload()
-                    }.disabled(!SwordCheats.anyOn)
+                    }
+                    .disabled(!SwordCheats.anyOn)
+                    .frame(minHeight: 44)
+                    .listRowBackground(panel)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(LinearGradient(colors: [Color(red: 0.02, green: 0.07, blue: 0.10),
+                                                Color(red: 0.01, green: 0.04, blue: 0.06)],
+                                       startPoint: .top, endPoint: .bottom))
             .navigationTitle("Cheats")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") { dismiss() }.fontWeight(.semibold)
                 }
             }
             .fileImporter(isPresented: $importing,
@@ -473,9 +540,7 @@ struct CheatManagerView: View {
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                     if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
-                        newCode = text
-                        message = "Imported \(url.lastPathComponent). Check it, then tap Save Cheat."
-                        messageIsError = false
+                        importText(text, fileName: url.lastPathComponent)
                     } else {
                         message = "Could not read that file as text."
                         messageIsError = true
@@ -486,6 +551,7 @@ struct CheatManagerView: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
         .onAppear { reload() }
     }
 }
