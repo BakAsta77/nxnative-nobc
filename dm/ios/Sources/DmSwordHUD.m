@@ -89,6 +89,10 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         _pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(editPinch:)];
         _pinch.enabled = NO;
+        // Holding a control with one finger and pinching with the other
+        // must resize it, not cancel the drag touch out from under it.
+        _pinch.cancelsTouchesInView = NO;
+        _pinch.delaysTouchesEnded = NO;
         [self addGestureRecognizer:_pinch];
     }
     return self;
@@ -178,10 +182,13 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         if (!stick && [name isEqualToString:kStick]) continue;
         CGRect r = [self rectForName:name in:safe];
         CGFloat radius = r.size.width / 2;
-        // Non-overlapping hit regions: cap at half the distance to the
-        // nearest other visible centre, so two buttons can never both
-        // claim the same point (custom layouts included).
-        for (NSUInteger j = 0; j < kDefCount; j++) {
+        // Non-overlapping hit regions in play: cap at half the distance
+        // to the nearest other visible centre, so two buttons can never
+        // both claim the same point (custom layouts included). In edit
+        // mode use the full circle instead: the cap shrank the joystick
+        // (D-pad neighbour) so its visible edge could not be grabbed to
+        // drag it; the nearest-ratio test below still disambiguates.
+        for (NSUInteger j = 0; !self.editing && j < kDefCount; j++) {
             if (j == i) continue;
             NSString *other = @(kDefs[j].name);
             if (![self visible:other] || [other isEqualToString:@"Gear"]) continue;
@@ -396,14 +403,14 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[
         title, sliderRow(@"Size", _sizeSlider, _sizeValue),
         sliderRow(@"Opacity", _opacitySlider, _opacityValue), _stickSeg, buttons]];
-    col.axis = UILayoutConstraintAxisVertical; col.spacing = 14;
+    col.axis = UILayoutConstraintAxisVertical; col.spacing = 10;
     col.translatesAutoresizingMaskIntoConstraints = NO;
     [bar.contentView addSubview:col];
     [NSLayoutConstraint activateConstraints:@[
         [col.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:20],
         [col.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-20],
-        [col.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:16],
-        [col.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-16]]];
+        [col.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:12],
+        [col.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-12]]];
     _editBar = bar;
     [self addSubview:bar];
     [self syncEditControls];
@@ -453,7 +460,14 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 - (void)editPinch:(UIPinchGestureRecognizer *)pinch {
     if (!self.editing) return;
     if (pinch.state == UIGestureRecognizerStateBegan) {
-        self.pinchName = self.dragName ?: [self pickAt:[pinch locationInView:self] includeStick:YES];
+        // Resize the held control, else whatever either finger (or the
+        // midpoint) is on -- a wide pinch on the joystick has its
+        // midpoint off the stick, so midpoint-only picking missed it.
+        NSString *name = self.dragName;
+        if (!name) name = [self pickAt:[pinch locationInView:self] includeStick:YES];
+        for (NSUInteger i = 0; !name && i < pinch.numberOfTouches; i++)
+            name = [self pickAt:[pinch locationOfTouch:i inView:self] includeStick:YES];
+        self.pinchName = name;
         self.pinchFrom = self.pinchName ? self.pos[self.pinchName][2].doubleValue : 1;
     }
     if (!self.pinchName) return;
@@ -539,7 +553,9 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     for (UITouch *t in touches) {
         CGPoint p = [t locationInView:self];
         if (self.editing) {
-            if (t == self.dragTouch && self.dragName) {
+            // While pinching, the holding finger must not also drag the
+            // control around; pinch owns it until it ends.
+            if (t == self.dragTouch && self.dragName && !self.pinchName) {
                 CGRect safe = self.safeRect;
                 CGRect r = [self rectForName:self.dragName in:safe];
                 CGFloat mx = MIN(r.size.width / 2, safe.size.width / 2);
@@ -620,7 +636,24 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     [self setNeedsDisplay];
 }
 
+- (BOOL)view:(UIView *)v containsControlAt:(CGPoint)point {
+    // point is in v's superview coordinates.
+    if (!CGRectContainsPoint(v.frame, point)) return NO;
+    if ([v isKindOfClass:UIControl.class]) return YES;
+    CGPoint inner = [v convertPoint:point fromView:v.superview];
+    for (UIView *sub in v.subviews)
+        if ([self view:sub containsControlAt:inner]) return YES;
+    return NO;
+}
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // Edit panel: only its real controls (sliders, segment, buttons)
+    // take touches. Its background passes through to this view so a
+    // control underneath/behind the panel can still be dragged or
+    // pinched -- the centred panel used to swallow joystick touches.
+    if (self.editing && self.editBar && !self.editBar.hidden &&
+        CGRectContainsPoint(self.editBar.frame, point) &&
+        ![self view:self.editBar containsControlAt:point])
+        return self;
     // The gear circle is a window onto DmGamepad.m's classic menu button
     // underneath (front_ios.m attaches this HUD above the pad; the classic
     // gear stays centred under this circle): let that touch fall through
@@ -635,12 +668,15 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     [super layoutSubviews];
     if (self.editBar && !self.editBar.hidden) {
         CGRect safe = self.safeRect;
-        CGFloat w = MIN(safe.size.width - 32, 560);
+        // Compact and docked top-centre (below the -/gear/+ row), not
+        // centred: the old 560pt centred panel covered the joystick
+        // and face buttons, so they could not be dragged at all.
+        CGFloat w = MIN(safe.size.width - 32, 460);
         CGFloat h = [self.editBar systemLayoutSizeFittingSize:CGSizeMake(w, 0)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
-        self.editBar.frame = CGRectMake(CGRectGetMidX(safe) - w / 2,
-                                        CGRectGetMidY(safe) - h / 2, w, h);
+        CGFloat y = CGRectGetMinY(safe) + MIN(44, MAX(8, safe.size.height - h - 8));
+        self.editBar.frame = CGRectMake(CGRectGetMidX(safe) - w / 2, y, w, h);
         [self bringSubviewToFront:self.editBar];
     }
     [self setNeedsDisplay];
