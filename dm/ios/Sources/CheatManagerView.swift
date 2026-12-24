@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 /// Cheat codes (Sword 1.3.2, build A3B75BCD3311385A): toggles for the
 /// host's Atmosphère cheat engine (dm/host/hle_cheats.c), which is compiled
@@ -11,6 +13,15 @@ import SwiftUI
 /// would be a dead toggle. Heap offsets are the community 1.3.x codes
 /// (Sword/Shield share them); region 1 (heap), not the 041F main form some
 /// sites list, which this host refuses as past the game image.
+///
+/// Players can also paste or import their own codes from the internet
+/// (Atmosphère format: an optional [Name] header, then lines of 8-digit
+/// hex words). Pasted codes are validated the way the engine parses them
+/// (whole hex words only; a line mixing words with prose would break the
+/// cheat there), saved in UserDefaults, and written into the same cheat
+/// file with their own toggles. A code that writes outside the heap is
+/// saved with a warning, not refused: the engine itself decides at load
+/// and keeps a cheat it cannot run switched off.
 enum SwordCheats {
     static var isSword: Bool {
         ((Bundle.main.object(forInfoDictionaryKey: "DMGameTitleID") as? String) ?? "").uppercased() == "0100ABF008968000"
@@ -35,8 +46,18 @@ enum SwordCheats {
               code: "04100000 45067DA4 01F38032"),
     ]
 
+    /// A cheat the player pasted or imported themselves.
+    struct CustomCheat: Codable, Identifiable {
+        var id: UUID
+        var name: String
+        var code: String   // normalized: lines of uppercase 8-digit hex words
+        var enabled: Bool
+    }
+
     private static let buildID = "A3B75BCD3311385A"
     private static let marker = "[Banana Cheats]"
+    private static let customKey = "launcher.customCheats.v1"
+    static let maxCustom = 50
 
     static func isOn(_ cheat: Cheat) -> Bool {
         UserDefaults.standard.bool(forKey: "launcher.cheat.\(cheat.id)")
@@ -47,10 +68,209 @@ enum SwordCheats {
         apply()
     }
 
-    static var anyOn: Bool { catalogue.contains { isOn($0) } }
+    static var customCheats: [CustomCheat] {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: customKey),
+                  let list = try? JSONDecoder().decode([CustomCheat].self, from: data) else { return [] }
+            return list
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: customKey)
+            }
+        }
+    }
+
+    static var anyOn: Bool {
+        catalogue.contains { isOn($0) } || customCheats.contains { $0.enabled }
+    }
 
     static func allOff() {
         for cheat in catalogue { UserDefaults.standard.set(false, forKey: "launcher.cheat.\(cheat.id)") }
+        var custom = customCheats
+        for i in custom.indices { custom[i].enabled = false }
+        customCheats = custom
+        apply()
+    }
+
+    // MARK: - Parsing pasted / imported codes
+
+    struct ParsedCheat {
+        let name: String
+        let code: String
+    }
+
+    enum ParseError: LocalizedError {
+        case empty
+        case line(Int, String)
+        case noCode(String)
+        case tooManyWords(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .empty:
+                return "No cheat code found. Paste lines like 04100000 45072DF4 000F423F, with or without a [Name] header."
+            case .line(let n, let token):
+                return "Line \(n): \"\(token)\" is not a whole 8-digit hex word. Check for typos or extra text on that line."
+            case .noCode(let name):
+                return "\"\(name)\" has no code lines under it."
+            case .tooManyWords(let name):
+                return "\"\(name)\" is over 8192 code words, more than the cheat engine runs."
+            }
+        }
+    }
+
+    private static func cleanName(_ raw: String, fallback: String) -> String {
+        var name = raw.filter { !"[]{}".contains($0) }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { name = fallback }
+        if name.count > 80 { name = String(name.prefix(80)).trimmingCharacters(in: .whitespaces) }
+        return name.isEmpty ? fallback : name
+    }
+
+    /// Parse Atmosphère cheat text the way dm/host/hle_cheats.c does:
+    /// [Name] / {Name} headers start a cheat (code words may follow the
+    /// header on the same line), a token of hex digits whose length is a
+    /// multiple of 8 is that many words (glued words split), a line of
+    /// pure prose is ignored, and a line mixing words with prose or with
+    /// hex that is not whole words is malformed. Words before any header
+    /// belong to one cheat named `defaultName`. Returns the cheats plus
+    /// warnings worth showing (master codes, non-heap writes).
+    static func parse(_ text: String, defaultName: String) -> Result<([ParsedCheat], [String]), ParseError> {
+        var sections: [(name: String, lines: [String], words: Int)] = []
+        var warnings: [String] = []
+        var proseLines = 0
+
+        func startSection(_ name: String) {
+            sections.append((name: name, lines: [], words: 0))
+        }
+
+        // Validate one line of code tokens; returns normalized words or
+        // the offending token. nil words + nil token = pure prose line.
+        func codeWords(_ line: String) -> (words: [String]?, bad: String?) {
+            var words: [String] = []
+            var bad: String? = nil
+            var prose = false
+            for token in line.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
+                let t = String(token)
+                if t.allSatisfy({ $0.isHexDigit }) {
+                    if t.count % 8 == 0 {
+                        var i = t.startIndex
+                        while i < t.endIndex {
+                            let j = t.index(i, offsetBy: 8)
+                            words.append(String(t[i..<j]).uppercased())
+                            i = j
+                        }
+                    } else if bad == nil {
+                        bad = t
+                    }
+                } else {
+                    prose = true
+                    if bad == nil { bad = t }
+                }
+            }
+            if words.isEmpty && prose {
+                // A title/comment line, not broken code — unless it holds
+                // a long hex token that is not whole words (a typo'd code).
+                let typo = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                    .map(String.init)
+                    .first { $0.count >= 4 && $0.count % 8 != 0 && $0.allSatisfy({ $0.isHexDigit }) }
+                return typo.map { (nil, $0) } ?? (nil, nil)
+            }
+            if bad != nil { return (nil, bad) }
+            return (words.isEmpty ? nil : words, nil)
+        }
+
+        let rawLines = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        for (index, raw) in rawLines.enumerated() {
+            let lineNo = index + 1
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
+            if line.hasPrefix("[") || line.hasPrefix("{") {
+                let close: Character = line.hasPrefix("[") ? "]" : "}"
+                if let end = line.firstIndex(of: close) {
+                    let inside = String(line[line.index(after: line.startIndex)..<end])
+                    let name = cleanName(inside, fallback: defaultName)
+                    if close == "}" {
+                        warnings.append("\"\(name)\" was a {master} code; saved as a normal toggle so you can switch it off.")
+                    }
+                    startSection(name)
+                    line = String(line[line.index(after: end)...]).trimmingCharacters(in: .whitespaces)
+                    if line.isEmpty { continue }
+                }
+            }
+            let (words, bad) = codeWords(line)
+            if let bad {
+                return .failure(.line(lineNo, bad))
+            }
+            guard let words else { proseLines += 1; continue }
+            if sections.isEmpty { startSection(cleanName(defaultName, fallback: "Custom Cheat")) }
+            sections[sections.count - 1].lines.append(words.joined(separator: " "))
+            sections[sections.count - 1].words += words.count
+            // A write outside the heap (region nybble of a 0xxxxxxx store
+            // is not 1) usually patches game code: signed pages on iPhone
+            // refuse it and the engine keeps that cheat off.
+            for word in words where word.hasPrefix("0") && word.count == 8 {
+                let region = word[word.index(word.startIndex, offsetBy: 2)]
+                if region != "1" {
+                    let name = sections[sections.count - 1].name
+                    let note = "\"\(name)\" writes outside the heap (code patch); on iPhone it will probably stay off. Heap codes start 04100000."
+                    if !warnings.contains(note) { warnings.append(note) }
+                    break
+                }
+            }
+        }
+        if proseLines > 0 {
+            warnings.append("\(proseLines) text line\(proseLines == 1 ? "" : "s") ignored (not code).")
+        }
+        let filled = sections.filter { !$0.lines.isEmpty }
+        if let empty = sections.first(where: { $0.lines.isEmpty }), !filled.isEmpty {
+            return .failure(.noCode(empty.name))
+        }
+        guard !filled.isEmpty else { return .failure(.empty) }
+        for section in filled where section.words > 8192 {
+            return .failure(.tooManyWords(section.name))
+        }
+        return .success((filled.map { ParsedCheat(name: $0.name, code: $0.lines.joined(separator: "\n")) }, warnings))
+    }
+
+    /// Save parsed cheats (switched on), names made unique against the
+    /// built-in catalogue and existing custom cheats so the engine's
+    /// .enabled list can tell them apart. Returns how many were saved.
+    @discardableResult
+    static func addCustom(_ parsed: [ParsedCheat]) -> Int {
+        var custom = customCheats
+        var taken = Set(catalogue.map(\.name) + custom.map(\.name))
+        var added = 0
+        for cheat in parsed {
+            guard custom.count < maxCustom else { break }
+            var name = cheat.name
+            var suffix = 2
+            while taken.contains(name) {
+                name = "\(cheat.name) (\(suffix))"
+                suffix += 1
+            }
+            taken.insert(name)
+            custom.append(CustomCheat(id: UUID(), name: name, code: cheat.code, enabled: true))
+            added += 1
+        }
+        customCheats = custom
+        apply()
+        return added
+    }
+
+    static func setCustomOn(_ id: UUID, _ on: Bool) {
+        var custom = customCheats
+        guard let i = custom.firstIndex(where: { $0.id == id }) else { return }
+        custom[i].enabled = on
+        customCheats = custom
+        apply()
+    }
+
+    static func deleteCustom(_ id: UUID) {
+        customCheats = customCheats.filter { $0.id != id }
         apply()
     }
 
@@ -76,11 +296,16 @@ enum SwordCheats {
             for cheat in catalogue {
                 text += "\n[\(cheat.name)]\n\(cheat.code)\n"
             }
+            let custom = customCheats
+            for cheat in custom {
+                text += "\n[\(cheat.name)]\n\(cheat.code)\n"
+            }
             try text.write(to: file, atomically: true, encoding: .utf8)
-            let enabled = catalogue.filter { isOn($0) }.map(\.name).joined(separator: "\n")
-            try (enabled.isEmpty ? "" : enabled + "\n")
+            var enabled = catalogue.filter { isOn($0) }.map(\.name)
+            enabled += custom.filter { $0.enabled }.map(\.name)
+            try (enabled.isEmpty ? "" : enabled.joined(separator: "\n") + "\n")
                 .write(to: folder.appendingPathComponent("\(buildID).enabled"), atomically: true, encoding: .utf8)
-            fputs("launcher: cheats: \(enabled.isEmpty ? "none on" : enabled.replacingOccurrences(of: "\n", with: ", "))\n", stderr)
+            fputs("launcher: cheats: \(enabled.isEmpty ? "none on" : enabled.joined(separator: ", "))\n", stderr)
             return true
         } catch {
             fputs("launcher: cheats: write failed: \(error.localizedDescription)\n", stderr)
@@ -93,6 +318,46 @@ struct CheatManagerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var refresh = 0
     @State private var customFile = false
+    @State private var custom: [SwordCheats.CustomCheat] = SwordCheats.customCheats
+    @State private var newName = ""
+    @State private var newCode = ""
+    @State private var message: String? = nil
+    @State private var messageIsError = false
+    @State private var importing = false
+
+    private func reload() {
+        custom = SwordCheats.customCheats
+        customFile = !SwordCheats.apply()
+        refresh += 1
+    }
+
+    private func savePasted() {
+        let fallback = newName.trimmingCharacters(in: .whitespaces).isEmpty ? "Custom Cheat" : newName
+        switch SwordCheats.parse(newCode, defaultName: fallback) {
+        case .failure(let error):
+            message = error.localizedDescription
+            messageIsError = true
+        case .success(let (parsed, warnings)):
+            let added = SwordCheats.addCustom(parsed)
+            if added == 0 {
+                message = "Custom cheat list is full (\(SwordCheats.maxCustom)). Delete one first."
+                messageIsError = true
+                return
+            }
+            newName = ""
+            newCode = ""
+            var text = "Saved \(added) cheat\(added == 1 ? "" : "s"), switched on. Applies when you press Play."
+            if added < parsed.count {
+                text += " \(parsed.count - added) skipped: list full."
+            }
+            if !warnings.isEmpty {
+                text += "\n" + warnings.joined(separator: "\n")
+            }
+            message = text
+            messageIsError = false
+            reload()
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -103,8 +368,7 @@ struct CheatManagerView: View {
                             get: { _ = refresh; return SwordCheats.isOn(cheat) },
                             set: { on in
                                 SwordCheats.setOn(cheat, on)
-                                customFile = !SwordCheats.apply()
-                                refresh += 1
+                                reload()
                             }
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -118,6 +382,69 @@ struct CheatManagerView: View {
                 } footer: {
                     Text("Changes apply when you press Play. Back up your save first and consider turning autosave off in-game while testing. Shiny / EXP / catch-rate codes patch game code, which iPhone signed apps cannot do, so only data cheats are listed.")
                 }
+
+                if !custom.isEmpty {
+                    Section {
+                        ForEach(custom) { cheat in
+                            Toggle(isOn: Binding(
+                                get: { cheat.enabled },
+                                set: { on in
+                                    SwordCheats.setCustomOn(cheat.id, on)
+                                    reload()
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(cheat.name)
+                                    Text("\(cheat.code.components(separatedBy: "\n").count) code line(s) — swipe to delete")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .onDelete { offsets in
+                            for i in offsets { SwordCheats.deleteCustom(custom[i].id) }
+                            reload()
+                        }
+                    } header: {
+                        Text("Your Cheats")
+                    }
+                }
+
+                Section {
+                    TextField("Name (optional if the code has [Name])", text: $newName)
+                        .autocorrectionDisabled()
+                    TextEditor(text: $newCode)
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 110)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.characters)
+                    HStack {
+                        Button("Paste") {
+                            if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                                newCode = clip
+                                message = nil
+                            } else {
+                                message = "Clipboard is empty. Copy a cheat code first, then tap Paste."
+                                messageIsError = true
+                            }
+                        }
+                        Spacer()
+                        Button("Import .txt") { importing = true }
+                        Spacer()
+                        Button("Save Cheat") { savePasted() }
+                            .disabled(newCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .fontWeight(.semibold)
+                    }
+                    if let message {
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(messageIsError ? Color.red : Color.secondary)
+                    }
+                } header: {
+                    Text("Add Your Own")
+                } footer: {
+                    Text("Paste a code you found online, e.g. [Max Money] then 04100000 45072DF4 000F423F. One paste can hold several [Name] cheats; each gets its own toggle. Codes must match Sword 1.3.2 — a code for another version can crash the game or corrupt a save, so back up first.")
+                }
+
                 if customFile {
                     Section {
                         Text("A custom cheat file is in Documents/cheats, so these toggles were not written over it.")
@@ -127,8 +454,7 @@ struct CheatManagerView: View {
                 Section {
                     Button("Turn All Cheats Off", role: .destructive) {
                         SwordCheats.allOff()
-                        customFile = !SwordCheats.apply()
-                        refresh += 1
+                        reload()
                     }.disabled(!SwordCheats.anyOn)
                 }
             }
@@ -138,7 +464,28 @@ struct CheatManagerView: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .fileImporter(isPresented: $importing,
+                          allowedContentTypes: [.plainText, .text],
+                          allowsMultipleSelection: false) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
+                        newCode = text
+                        message = "Imported \(url.lastPathComponent). Check it, then tap Save Cheat."
+                        messageIsError = false
+                    } else {
+                        message = "Could not read that file as text."
+                        messageIsError = true
+                    }
+                case .failure(let error):
+                    message = error.localizedDescription
+                    messageIsError = true
+                }
+            }
         }
-        .onAppear { customFile = !SwordCheats.apply() }
+        .onAppear { reload() }
     }
 }
