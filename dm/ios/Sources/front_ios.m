@@ -838,6 +838,41 @@ void front_screenshot_take(void) {
     });
 }
 
+// Quit Game (in-game menu, GameMenu.swift): iOS has no termination callback, so swiping the app away can cut a save the game still holds in memory.
+// Confirm first (unsaved progress is the player's to lose), then ask the game to flush: dm_oe_request_exit queues Horizon message 4 (Exit) when the game
+// holds an exit-request handling section, and its continuation runs when the game leaves it (hle_oe.c; the Mac front end quits the same way). A game
+// outside the section quits at once. Either way the committed save is flushed to cloud saves before the graceful shutdown ends the process, and a game
+// that never leaves the section is quit after 15 s, Horizon's own wait.
+static _Atomic int g_quit_claimed;   // the one quit path that runs: the game's continuation, the no-lock quit, or the 15 s timeout
+static void quit_do(void) {   // g_quit_claimed already taken
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!save_sync_flush(10000)) LOG("front end: quit: the save did not reach the cloud in time; it goes at the next start");
+        dm_host_shutdown("Quit Game");
+    });
+}
+static void quit_finish(void) { if (!atomic_exchange(&g_quit_claimed, 1)) quit_do(); }
+void front_quit_game(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_quit_game(); }); return; }
+    if (atomic_load(&g_quit_claimed)) return;
+    UIViewController *vc = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    if (!vc) { LOG("[RED] front end: no window for the quit confirmation"); return; }
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Quit Game?"
+        message:@"Save in the game first — unsaved progress will be lost. The game will be asked to flush its save, then the app will close."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Quit" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        (void)action;
+        LOG("front end: Quit Game confirmed");
+        if (!dm_oe_request_exit(quit_finish)) quit_finish();   // no exit lock held: nothing for the game to flush
+        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!atomic_exchange(&g_quit_claimed, 1)) { LOG("[RED] front end: quit: the game did not leave its exit section in 15 s, quitting anyway"); quit_do(); }
+        });
+    }]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
+
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;
 // the iOS front end used not to implement it, so there was only a log line and the player never learned that progress was not being saved
 void front_save_failed(int err) {

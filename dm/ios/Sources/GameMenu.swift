@@ -8,7 +8,7 @@ var gameMenuModel: LauncherModel?   // the settings screen's model (Launcher.swi
 
 // Front ends supply DM_GAME_MENU_TEXT in this order. Keep each position stable for older front ends.
 enum GameMenuText: Int, CaseIterable {
-    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls, editTouchControls
+    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls, editTouchControls, quitGame
 
     var english: String {
         switch self {
@@ -19,6 +19,7 @@ enum GameMenuText: Int, CaseIterable {
         case .screenshot: return "Take Screenshot"
         case .touchControls: return "Touch controls"
         case .editTouchControls: return "Edit Touch Controls"
+        case .quitGame: return "Quit Game"
         }
     }
 
@@ -76,6 +77,10 @@ private func gameMenuItems() -> [UIMenuElement] {
     // First, above the layout and the settings: it is the one mid-game action a player reaches for often
     let shot = UIAction(title: GameMenuText.screenshot.text, image: UIImage(systemName: "camera")) { _ in front_screenshot_take() }
     items.insert(UIMenu(options: .displayInline, children: [shot]), at: 0)
+    // Last, away from the everyday rows: confirms first, then the game is asked to flush its save before the app closes (front_ios.m)
+    let quit = UIAction(title: GameMenuText.quitGame.text, image: UIImage(systemName: "power"), attributes: .destructive) { _ in front_quit_game() }
+    quit.subtitle = "Save in-game first"
+    items.append(UIMenu(options: .displayInline, children: [quit]))
     return items
 }
 

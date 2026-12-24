@@ -8,6 +8,7 @@ extern "C" {
 #endif
 void *dm_game_menu(void);   // GameMenu.swift: a retained UIMenu, rebuilt each time it opens
 void front_screenshot_take(void);   // front_ios.m: clean async screenshot of the next presented frame → Photos (fallback: DM_ALBUM_DIR / Documents/album)
+void front_quit_game(void);   // front_ios.m: confirm, ask the game to flush its save (exit request), flush cloud saves, then graceful shutdown
 bool dm_pad_tap(void);   // DmGamepad.m: Tap mode (no controls, every touch to the game)
 bool dm_pad_tap_offered(void);   // Tap only in handheld mode
 void dm_pad_tap_set(bool on);   // releases every touch first, and is saved for the next start
