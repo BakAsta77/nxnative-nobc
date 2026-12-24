@@ -92,8 +92,9 @@ struct Box<Rows: View>: View {
         #else
         .background {
             let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-            // Solid fill, no material blur/shadow: settings scroll stays smooth.
-            shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.82))
+            // Near-opaque solid fill, no material blur/shadow: settings scroll
+            // stays smooth and hero art cannot ghost through the rows.
+            shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.97))
         }
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
             .strokeBorder(Color.white.opacity(0.12), lineWidth: 1))

@@ -51,6 +51,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 @property (nonatomic) UITouch *dragTouch;
 @property (nonatomic) CGPoint dragGrab; // centre - touch point
 @property (nonatomic) UIView *editBar;
+@property (nonatomic) UIStackView *editBody;
+@property (nonatomic) UIButton *editCollapse;
 @property (nonatomic) UIPinchGestureRecognizer *pinch;
 @property (nonatomic) NSString *pinchName;
 @property (nonatomic) CGFloat pinchFrom;
@@ -368,10 +370,15 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 - (void)buildEditBar {
     // Classic editor panel: Size + Opacity sliders, Floating/Fixed stick,
     // Reset / Cancel / Done (matches DmGamepad.m Edit Touch Controls).
-    UIVisualEffectView *bar = [[UIVisualEffectView alloc]
-        initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
-    bar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    bar.layer.cornerRadius = 20; bar.clipsToBounds = YES;
+    // Compact solid panel (no blur): the old tall centred panel covered
+    // the D-pad / face buttons in landscape. Sliders sit side by side,
+    // segment + buttons share one row, and the chevron collapses the
+    // body to a slim bar so every control stays reachable.
+    UIView *bar = [UIView new];
+    bar.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
+    bar.layer.cornerRadius = 16; bar.clipsToBounds = YES;
+    bar.layer.borderWidth = 1;
+    bar.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
     __weak DmSwordHUDView *w = self;
     UILabel *(^label)(NSString *) = ^UILabel *(NSString *t) {
         UILabel *l = [UILabel new]; l.text = t; l.textColor = UIColor.whiteColor;
@@ -402,27 +409,47 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     UIStackView *(^sliderRow)(NSString *, UISlider *, UILabel *) =
         ^UIStackView *(NSString *name, UISlider *slider, UILabel *value) {
             UILabel *n = label(name);
-            [n.widthAnchor constraintEqualToConstant:64].active = YES;
-            [value.widthAnchor constraintEqualToConstant:52].active = YES;
-            UIStackView *r = [[UIStackView alloc] initWithArrangedSubviews:@[n, slider, value]];
-            r.spacing = 12; r.alignment = UIStackViewAlignmentCenter; return r;
+            UIStackView *head = [[UIStackView alloc] initWithArrangedSubviews:@[n, value]];
+            head.spacing = 6; head.alignment = UIStackViewAlignmentCenter;
+            UIStackView *r = [[UIStackView alloc] initWithArrangedSubviews:@[head, slider]];
+            r.axis = UILayoutConstraintAxisVertical; r.spacing = 0; return r;
         };
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[
         button(@"Reset", NO, ^{ [w resetLayout]; }),
         button(@"Cancel", NO, ^{ [w cancelEditing]; }),
         button(@"Done", YES, ^{ [w endEditing]; })]];
     buttons.spacing = 10; buttons.distribution = UIStackViewDistributionFillEqually;
-    UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[
-        title, sliderRow(@"Size", _sizeSlider, _sizeValue),
-        sliderRow(@"Opacity", _opacitySlider, _opacityValue), _stickSeg, buttons]];
-    col.axis = UILayoutConstraintAxisVertical; col.spacing = 10;
+    _editCollapse = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_editCollapse setImage:[UIImage systemImageNamed:@"chevron.up"] forState:UIControlStateNormal];
+    _editCollapse.tintColor = UIColor.whiteColor;
+    _editCollapse.accessibilityLabel = @"Collapse editor panel";
+    [_editCollapse addAction:[UIAction actionWithHandler:^(UIAction *a) {
+        BOOL hide = !w.editBody.hidden;
+        w.editBody.hidden = hide;
+        [w.editCollapse setImage:[UIImage systemImageNamed:hide ? @"chevron.down" : @"chevron.up"]
+                        forState:UIControlStateNormal];
+        [w setNeedsLayout];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *head = [[UIStackView alloc] initWithArrangedSubviews:@[title, _editCollapse]];
+    head.spacing = 8; head.alignment = UIStackViewAlignmentCenter;
+    UIStackView *sliders = [[UIStackView alloc] initWithArrangedSubviews:@[
+        sliderRow(@"Size", _sizeSlider, _sizeValue),
+        sliderRow(@"Opacity", _opacitySlider, _opacityValue)]];
+    sliders.spacing = 18; sliders.distribution = UIStackViewDistributionFillEqually;
+    UIStackView *foot = [[UIStackView alloc] initWithArrangedSubviews:@[_stickSeg, buttons]];
+    foot.spacing = 12; foot.alignment = UIStackViewAlignmentCenter;
+    [_stickSeg.widthAnchor constraintGreaterThanOrEqualToConstant:190].active = YES;
+    _editBody = [[UIStackView alloc] initWithArrangedSubviews:@[sliders, foot]];
+    _editBody.axis = UILayoutConstraintAxisVertical; _editBody.spacing = 6;
+    UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[head, _editBody]];
+    col.axis = UILayoutConstraintAxisVertical; col.spacing = 4;
     col.translatesAutoresizingMaskIntoConstraints = NO;
-    [bar.contentView addSubview:col];
+    [bar addSubview:col];
     [NSLayoutConstraint activateConstraints:@[
-        [col.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:20],
-        [col.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-20],
-        [col.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:12],
-        [col.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-12]]];
+        [col.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
+        [col.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
+        [col.topAnchor constraintEqualToAnchor:bar.topAnchor constant:8],
+        [col.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-8]]];
     _editBar = bar;
     [self addSubview:bar];
     [self syncEditControls];
@@ -684,7 +711,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         // Compact and docked top-centre (below the -/gear/+ row), not
         // centred: the old 560pt centred panel covered the joystick
         // and face buttons, so they could not be dragged at all.
-        CGFloat w = MIN(safe.size.width - 32, 460);
+        CGFloat w = MIN(safe.size.width - 32, 560);
         CGFloat h = [self.editBar systemLayoutSizeFittingSize:CGSizeMake(w, 0)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;

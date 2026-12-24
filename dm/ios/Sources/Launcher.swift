@@ -576,7 +576,7 @@ private struct LauncherView: View {
                                          startRadius: 0, endRadius: side * 0.5))
                     .frame(width: side, height: side)
                     .scaleEffect(heroGlow ? 1.08 : 0.96)
-                    .opacity((tab == "settings" ? 0.45 : 0.85) * (heroGlow ? 1 : 0.55))
+                    .opacity((tab == "settings" ? 0.22 : 0.9) * (heroGlow ? 1 : 0.55))
                     .position(center)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -587,12 +587,54 @@ private struct LauncherView: View {
                     .mask(RadialGradient(colors: [.black, .black.opacity(0.85), .clear],
                                          center: .center,
                                          startRadius: side * 0.18, endRadius: side * 0.52))
-                    .opacity(tab == "settings" ? 0.30 : 0.55)
-                    .scaleEffect(heroGlow ? 1.015 : 1)
-                    .offset(y: heroGlow ? -3 : 0)
+                    .opacity(tab == "settings" ? 0.12 : 0.58)
+                    .scaleEffect(heroGlow ? 1.03 : 1)
+                    .offset(y: heroGlow ? -6 : 0)
                     .position(center)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
+                // Richer motion, still transform/opacity only: counter-
+                // rotating dashed rings, drifting sparkles and a sword-
+                // light streak sweeping across the art. No blur, material
+                // or shadow, fixed small element count, outside scroll
+                // content -- so no scroll lag. Dimmed hard on Settings.
+                ZStack {
+                    Circle()
+                        .strokeBorder(theme.accent.opacity(0.5),
+                                      style: StrokeStyle(lineWidth: 2, dash: [10, 14]))
+                        .frame(width: side * 0.94, height: side * 0.94)
+                        .rotationEffect(.degrees(heroGlow ? 26 : -26))
+                        .scaleEffect(heroGlow ? 1.02 : 0.98)
+                    Circle()
+                        .strokeBorder(theme.secondary.opacity(0.45),
+                                      style: StrokeStyle(lineWidth: 1.5, dash: [4, 18]))
+                        .frame(width: side * 0.8, height: side * 0.8)
+                        .rotationEffect(.degrees(heroGlow ? -34 : 34))
+                    Capsule()
+                        .fill(LinearGradient(colors: [.clear, Color.white.opacity(0.75), .clear],
+                                             startPoint: .leading, endPoint: .trailing))
+                        .frame(width: side * 0.95, height: 3)
+                        .rotationEffect(.degrees(-24))
+                        .offset(x: heroGlow ? side * 0.22 : -side * 0.22, y: -side * 0.16)
+                        .opacity(heroGlow ? 0.85 : 0.15)
+                    ForEach(0..<14, id: \.self) { i in
+                        let angle = Double(i) * 2.399
+                        let radius = side * (0.27 + 0.045 * CGFloat(i % 5))
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(i % 3 == 0 ? theme.secondary : theme.accent)
+                            .frame(width: i % 4 == 0 ? 7 : 4.5, height: i % 4 == 0 ? 7 : 4.5)
+                            .rotationEffect(.degrees(45))
+                            .scaleEffect(heroGlow ? 1.35 : 0.55)
+                            .opacity(heroGlow ? 0.95 : 0.25)
+                            .offset(x: CGFloat(cos(angle)) * radius,
+                                    y: CGFloat(sin(angle)) * radius + (heroGlow ? -10 : 6))
+                    }
+                }
+                .frame(width: side, height: side)
+                .opacity(tab == "settings" ? 0.18 : 1)
+                .position(center)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
             LinearGradient(stops: [
                 .init(color: .black.opacity(0.35), location: 0),
