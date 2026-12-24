@@ -48,6 +48,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 @property (nonatomic) NSMutableSet<NSNumber *> *pressed;
 @property (nonatomic) BOOL editing;
 @property (nonatomic) NSString *dragName;
+@property (nonatomic) NSString *selectedName; // tapped control: Size slider resizes ONLY this one
+@property (nonatomic) UILabel *editTitle;
 @property (nonatomic) UITouch *dragTouch;
 @property (nonatomic) CGPoint dragGrab; // centre - touch point
 @property (nonatomic) UIView *editBar;
@@ -144,7 +146,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     self.hudScale = 1.0; self.hudOpacity = 1.0; self.floatingStick = NO;
     [self syncEditControls];
     [self loadLayout];
-    self.dragName = nil;
+    self.dragName = nil; self.selectedName = nil;
+    [self syncEditControls];
     [self setNeedsDisplay];
 }
 
@@ -345,7 +348,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
             NSString *name = @(kDefs[i].name);
             if (![self visible:name] || [name isEqualToString:@"Gear"]) continue;
             CGRect r = CGRectInset([self rectForName:name in:safe], -4, -4);
-            BOOL sel = [name isEqualToString:self.dragName] || [name isEqualToString:self.pinchName];
+            BOOL sel = [name isEqualToString:self.selectedName] || [name isEqualToString:self.dragName] || [name isEqualToString:self.pinchName];
             CGContextSaveGState(ctx);
             CGFloat dash[] = {6, 4};
             CGContextSetLineDash(ctx, 0, dash, 2);
@@ -361,9 +364,18 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 
 - (void)syncEditControls {
     if (!self.sizeSlider) return;
-    self.sizeSlider.value = self.hudScale;
+    // Size is per-control: it reads/writes only the tapped (selected)
+    // button's own scale, never every control at once.
+    BOOL hasSel = self.selectedName && self.pos[self.selectedName];
+    double selScale = hasSel ? self.pos[self.selectedName][2].doubleValue : 1.0;
+    self.sizeSlider.value = selScale;
+    self.sizeSlider.enabled = hasSel;
+    self.sizeSlider.alpha = hasSel ? 1.0 : 0.35;
     self.opacitySlider.value = self.hudOpacity;
-    self.sizeValue.text = [NSString stringWithFormat:@"%d%%", (int)lround(self.hudScale * 100)];
+    self.sizeValue.text = hasSel ? [NSString stringWithFormat:@"%d%%", (int)lround(selScale * 100)] : @"--";
+    if (self.editTitle)
+        self.editTitle.text = hasSel ? [NSString stringWithFormat:@"%@ selected - drag, pinch or Size", self.selectedName]
+                                     : @"Tap a control to select it";
     self.opacityValue.text = [NSString stringWithFormat:@"%d%%", (int)lround(self.hudOpacity * 100)];
     self.stickSeg.selectedSegmentIndex = self.floatingStick ? 0 : 1;
 }
@@ -384,13 +396,15 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         UILabel *l = [UILabel new]; l.text = t; l.textColor = UIColor.whiteColor;
         l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline]; return l;
     };
-    UILabel *title = label(@"Drag or pinch a control");
+    UILabel *title = label(@"Tap a control to select it"); _editTitle = title;
     _sizeSlider = [UISlider new]; _sizeSlider.minimumValue = 0.6; _sizeSlider.maximumValue = 1.6;
     _opacitySlider = [UISlider new]; _opacitySlider.minimumValue = 0.25; _opacitySlider.maximumValue = 1.0;
     _sizeValue = label(@"100%"); _opacityValue = label(@"100%");
     _sizeValue.textAlignment = NSTextAlignmentRight; _opacityValue.textAlignment = NSTextAlignmentRight;
     [_sizeSlider addAction:[UIAction actionWithHandler:^(UIAction *a) {
-        w.hudScale = w.sizeSlider.value; [w syncEditControls]; [w setNeedsDisplay]; }]
+        if (w.selectedName && w.pos[w.selectedName])
+            w.pos[w.selectedName][2] = @(MIN(MAX(w.sizeSlider.value, 0.6), 1.6));
+        [w syncEditControls]; [w setNeedsDisplay]; }]
         forControlEvents:UIControlEventValueChanged];
     [_opacitySlider addAction:[UIAction actionWithHandler:^(UIAction *a) {
         w.hudOpacity = w.opacitySlider.value; [w syncEditControls]; [w setNeedsDisplay]; }]
@@ -433,7 +447,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     UIStackView *head = [[UIStackView alloc] initWithArrangedSubviews:@[title, _editCollapse]];
     head.spacing = 8; head.alignment = UIStackViewAlignmentCenter;
     UIStackView *sliders = [[UIStackView alloc] initWithArrangedSubviews:@[
-        sliderRow(@"Size", _sizeSlider, _sizeValue),
+        sliderRow(@"Selected size", _sizeSlider, _sizeValue),
         sliderRow(@"Opacity", _opacitySlider, _opacityValue)]];
     sliders.spacing = 18; sliders.distribution = UIStackViewDistributionFillEqually;
     UIStackView *foot = [[UIStackView alloc] initWithArrangedSubviews:@[_stickSeg, buttons]];
@@ -467,7 +481,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         else [ud removeObjectForKey:kLayoutKey];
         [self loadLayout];
     }
-    self.editing = NO; self.dragName = nil; self.dragTouch = nil; self.pinchName = nil;
+    self.editing = NO; self.dragName = nil; self.dragTouch = nil; self.pinchName = nil; self.selectedName = nil;
     self.editBar.hidden = YES; self.pinch.enabled = NO;
     [self setNeedsDisplay];
 }
@@ -489,7 +503,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 - (void)endEditing {
     if (!self.editing) return;
     self.editing = NO;
-    self.dragName = nil; self.dragTouch = nil; self.pinchName = nil;
+    self.dragName = nil; self.dragTouch = nil; self.pinchName = nil; self.selectedName = nil;
     self.editBar.hidden = YES;
     self.pinch.enabled = NO;
     [self saveLayout];
@@ -507,12 +521,14 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         for (NSUInteger i = 0; !name && i < pinch.numberOfTouches; i++)
             name = [self pickAt:[pinch locationOfTouch:i inView:self] includeStick:YES];
         self.pinchName = name;
+        if (name) { self.selectedName = name; [self syncEditControls]; }
         self.pinchFrom = self.pinchName ? self.pos[self.pinchName][2].doubleValue : 1;
     }
     if (!self.pinchName) return;
     if (pinch.state == UIGestureRecognizerStateBegan ||
         pinch.state == UIGestureRecognizerStateChanged) {
         self.pos[self.pinchName][2] = @(MIN(MAX(self.pinchFrom * pinch.scale, 0.6), 1.6));
+        [self syncEditControls];
         [self setNeedsDisplay];
     } else {
         [self saveLayout];
@@ -545,7 +561,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
                 NSString *name = [self pickAt:p includeStick:YES];
                 if (name) {
                     CGRect r = [self rectForName:name in:safe];
-                    self.dragName = name; self.dragTouch = t;
+                    self.dragName = name; self.dragTouch = t; self.selectedName = name;
+                    [self syncEditControls];
                     self.dragGrab = CGPointMake(CGRectGetMidX(r) - p.x, CGRectGetMidY(r) - p.y);
                     [self setNeedsDisplay];
                 }
