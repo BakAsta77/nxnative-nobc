@@ -5,6 +5,7 @@
 // Documents/env.txt starts the game at once with the saved choices; DM_SAVED_CHOICES=0 ignores them (and keeps them).
 import SwiftUI
 import UIKit
+import ImageIO
 import UniformTypeIdentifiers
 import os
 
@@ -32,10 +33,12 @@ private struct LauncherTheme {
     static var current: LauncherTheme {
         switch ((info("DMGameTitleID") as? String) ?? "").uppercased() {
         case "0100ABF008968000":   // Pokemon Sword
-            return LauncherTheme(accent: Color(red: 0.16, green: 0.55, blue: 1.00),
-                                 secondary: Color(red: 0.98, green: 0.78, blue: 0.25),
-                                 washTop: Color(red: 0.05, green: 0.13, blue: 0.30),
-                                 washBottom: Color(red: 0.02, green: 0.04, blue: 0.10),
+            // Matched to the animated GIF background: Greninja cyan-blue,
+            // green energy accent, deep forest-teal wash.
+            return LauncherTheme(accent: Color(red: 0.05, green: 0.72, blue: 0.95),
+                                 secondary: Color(red: 0.38, green: 0.95, blue: 0.45),
+                                 washTop: Color(red: 0.02, green: 0.20, blue: 0.17),
+                                 washBottom: Color(red: 0.01, green: 0.05, blue: 0.04),
                                  tagline: "A GALAR ADVENTURE AWAITS", subtitle: "Galar Region", heroArt: true)
         case "0100B8E016F76000":   // NieR Automata
             return LauncherTheme(accent: Color(red: 0.85, green: 0.72, blue: 0.45),
@@ -85,6 +88,56 @@ private enum LauncherArt {
     }
 }
 
+
+/// Animated GIF launcher background (Sword): frames decoded once with
+/// ImageIO from the embedded GIF (LauncherGIFData.swift) and played by a
+/// UIImageView at the GIF's own frame timing, looping forever. Aspect-fill
+/// covers every screen aspect (the 16:9 art crops at the sides in portrait,
+/// never stretches). Animation toggle off / Reduce Motion shows frame one.
+private struct LauncherGIFBackground: UIViewRepresentable {
+    let animated: Bool
+
+    private static let image: UIImage? = {
+        guard let data = LauncherGIFData.data,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return nil }
+        var frames: [UIImage] = []
+        var total: TimeInterval = 0
+        for i in 0..<count {
+            guard let cg = CGImageSourceCreateImageAtIndex(source, i, nil) else { continue }
+            frames.append(UIImage(cgImage: cg))
+            var delay = 0.1
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any],
+               let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any],
+               let d = gif[kCGImagePropertyGIFDelayTime] as? Double, d > 0 {
+                delay = d
+            }
+            total += delay
+        }
+        guard frames.count > 1 else { return frames.first }
+        return UIImage.animatedImage(with: frames, duration: total)
+    }()
+
+    func makeUIView(context: Context) -> UIImageView {
+        let view = UIImageView(image: Self.image)
+        view.contentMode = .scaleAspectFill
+        view.clipsToBounds = true
+        view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+        return view
+    }
+
+    func updateUIView(_ view: UIImageView, context: Context) {
+        if animated {
+            if !view.isAnimating { view.startAnimating() }
+        } else {
+            view.stopAnimating()
+            view.image = Self.image?.images?.first ?? Self.image
+        }
+    }
+}
+
 /// Premium glass surface: frosted material under a dark tint, hairline edge.
 /// One treatment for the room panel, bottom cards and the top pill so the
 /// launcher reads as a single designed surface over the hero art.
@@ -93,8 +146,8 @@ private extension View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let theme = LauncherTheme.current
         return background {
-            shape.fill(LinearGradient(colors: [Color(red: 0.04, green: 0.10, blue: 0.24).opacity(0.92),
-                                               Color(red: 0.01, green: 0.03, blue: 0.09).opacity(0.94)],
+            shape.fill(LinearGradient(colors: [theme.washTop.opacity(0.92),
+                                               theme.washBottom.opacity(0.94)],
                                       startPoint: .topLeading, endPoint: .bottomTrailing))
         }
         .overlay(shape.strokeBorder(LinearGradient(colors: [theme.secondary.opacity(0.55),
@@ -222,7 +275,7 @@ private struct LauncherAnimationRow: View {
                 HStack(spacing: 6) {
                     Text("Launcher animation")
                     InfoButton(title: "Launcher animation",
-                               text: "The slow glow and drift behind the launcher art. Turn it off for a still background; the system Reduce Motion setting also keeps it still.")
+                               text: "The animated GIF background and its glow. Turn it off for a still first frame; the system Reduce Motion setting also keeps it still.")
                 }
             }
             Spacer(minLength: 8)
@@ -334,12 +387,12 @@ private struct RoomCodeRow: View {
                     .font(.system(size: 12, weight: .bold))
                 Text(title).font(.system(size: 14, weight: .bold))
             }
-            .foregroundStyle(selected ? (value == "host" ? Color(red: 0.16, green: 0.10, blue: 0.01) : Color.white)
+            .foregroundStyle(selected ? (value == "host" ? Color(red: 0.02, green: 0.16, blue: 0.05) : Color.white)
                                       : Color.white.opacity(0.6))
             .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(selected ? (value == "host"
-                    ? LinearGradient(colors: [Color(red: 1, green: 0.85, blue: 0.38), theme.secondary],
+                    ? LinearGradient(colors: [Color(red: 0.65, green: 1, blue: 0.55), theme.secondary],
                                      startPoint: .top, endPoint: .bottom)
                     : LinearGradient(colors: [theme.accent, theme.washTop],
                                      startPoint: .top, endPoint: .bottom))
@@ -604,77 +657,28 @@ private struct LauncherView: View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
-            if theme.heroArt, let icon = LauncherArt.icon {
-                let side = min(size.width, size.height) * 0.96
-                let landscape = size.width >= size.height
-                let center = CGPoint(x: landscape ? size.width - side / 2 : size.width / 2,
-                                     y: landscape ? size.height / 2 : side / 2 + 24)
+            if theme.heroArt {
+                // Full-bleed animated GIF background, dimmed on Settings so
+                // rows stay readable; scrims below keep text legible.
+                LauncherGIFBackground(animated: animationOn && !reduceMotion)
+                    .frame(width: size.width, height: size.height)
+                    .opacity(tab == "settings" ? 0.30 : 0.92)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                LinearGradient(colors: [theme.washBottom.opacity(0.72), .clear],
+                               startPoint: .leading, endPoint: .trailing)
+                    .allowsHitTesting(false)
                 Circle()
-                    .fill(RadialGradient(colors: [theme.accent.opacity(0.38),
-                                                  theme.secondary.opacity(0.14), .clear],
+                    .fill(RadialGradient(colors: [theme.secondary.opacity(0.30),
+                                                  theme.accent.opacity(0.12), .clear],
                                          center: .center,
-                                         startRadius: 0, endRadius: side * 0.5))
-                    .frame(width: side, height: side)
+                                         startRadius: 0, endRadius: min(size.width, size.height) * 0.5))
+                    .frame(width: min(size.width, size.height), height: min(size.width, size.height))
                     .scaleEffect(heroGlow ? 1.08 : 0.96)
-                    .opacity((tab == "settings" ? 0.22 : 0.9) * (heroGlow ? 1 : 0.55))
-                    .position(center)
+                    .opacity((tab == "settings" ? 0.25 : 0.8) * (heroGlow ? 1 : 0.55))
+                    .position(x: size.width * 0.72, y: size.height * 0.42)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
-                Image(uiImage: icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: side, height: side)
-                    .mask(RadialGradient(colors: [.black, .black.opacity(0.85), .clear],
-                                         center: .center,
-                                         startRadius: side * 0.18, endRadius: side * 0.52))
-                    .opacity(tab == "settings" ? 0.12 : 0.58)
-                    .scaleEffect(heroGlow ? 1.03 : 1)
-                    .offset(y: heroGlow ? -6 : 0)
-                    .position(center)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                // Richer motion, still transform/opacity only: counter-
-                // rotating dashed rings, drifting sparkles and a sword-
-                // light streak sweeping across the art. No blur, material
-                // or shadow, fixed small element count, outside scroll
-                // content -- so no scroll lag. Dimmed hard on Settings.
-                ZStack {
-                    Circle()
-                        .strokeBorder(theme.accent.opacity(0.5),
-                                      style: StrokeStyle(lineWidth: 2, dash: [10, 14]))
-                        .frame(width: side * 0.94, height: side * 0.94)
-                        .rotationEffect(.degrees(heroGlow ? 26 : -26))
-                        .scaleEffect(heroGlow ? 1.02 : 0.98)
-                    Circle()
-                        .strokeBorder(theme.secondary.opacity(0.45),
-                                      style: StrokeStyle(lineWidth: 1.5, dash: [4, 18]))
-                        .frame(width: side * 0.8, height: side * 0.8)
-                        .rotationEffect(.degrees(heroGlow ? -34 : 34))
-                    Capsule()
-                        .fill(LinearGradient(colors: [.clear, Color.white.opacity(0.75), .clear],
-                                             startPoint: .leading, endPoint: .trailing))
-                        .frame(width: side * 0.95, height: 3)
-                        .rotationEffect(.degrees(-24))
-                        .offset(x: heroGlow ? side * 0.22 : -side * 0.22, y: -side * 0.16)
-                        .opacity(heroGlow ? 0.85 : 0.15)
-                    ForEach(0..<14, id: \.self) { i in
-                        let angle = Double(i) * 2.399
-                        let radius = side * (0.27 + 0.045 * CGFloat(i % 5))
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                            .fill(i % 3 == 0 ? theme.secondary : theme.accent)
-                            .frame(width: i % 4 == 0 ? 7 : 4.5, height: i % 4 == 0 ? 7 : 4.5)
-                            .rotationEffect(.degrees(45))
-                            .scaleEffect(heroGlow ? 1.35 : 0.55)
-                            .opacity(heroGlow ? 0.95 : 0.25)
-                            .offset(x: CGFloat(cos(angle)) * radius,
-                                    y: CGFloat(sin(angle)) * radius + (heroGlow ? -10 : 6))
-                    }
-                }
-                .frame(width: side, height: side)
-                .opacity(tab == "settings" ? 0.18 : 1)
-                .position(center)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
             }
             LinearGradient(stops: [
                 .init(color: .black.opacity(0.35), location: 0),
@@ -745,14 +749,14 @@ private struct LauncherView: View {
                     .frame(width: 28, height: 2)
                 Text(theme.tagline)
                     .font(.system(size: 11, weight: .bold)).tracking(3)
-                    .foregroundStyle(Color(red: 0.72, green: 0.85, blue: 1)).lineLimit(1).minimumScaleFactor(0.65)
+                    .foregroundStyle(Color(red: 0.70, green: 1, blue: 0.78)).lineLimit(1).minimumScaleFactor(0.65)
                 Rectangle().fill(LinearGradient(colors: [theme.secondary, .clear],
                                                 startPoint: .leading, endPoint: .trailing))
                     .frame(width: 28, height: 2)
             }
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
                 .font(.system(size: compact ? 40 : 46, weight: .heavy, design: .rounded)).italic()
-                .foregroundStyle(LinearGradient(colors: [.white, Color(red: 0.78, green: 0.88, blue: 1), theme.accent],
+                .foregroundStyle(LinearGradient(colors: [.white, Color(red: 0.65, green: 0.95, blue: 1), theme.secondary],
                                                 startPoint: .top, endPoint: .bottom))
                 .lineLimit(1).minimumScaleFactor(0.55)
             HStack(spacing: 8) {
@@ -984,10 +988,10 @@ private struct LauncherView: View {
             .padding(.horizontal, 20)
             .frame(maxWidth: 340, minHeight: compact ? 56 : 64, maxHeight: compact ? 56 : 64)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(LinearGradient(
-                colors: [Color(red: 0.05, green: 0.38, blue: 0.95), theme.accent, Color(red: 0.02, green: 0.16, blue: 0.55)],
+                colors: [Color(red: 0.02, green: 0.55, blue: 0.85), theme.accent, Color(red: 0.02, green: 0.35, blue: 0.30)],
                 startPoint: .topLeading, endPoint: .bottomTrailing)))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(LinearGradient(colors: [Color(red: 1, green: 0.88, blue: 0.45), theme.secondary],
+                .strokeBorder(LinearGradient(colors: [Color(red: 0.65, green: 1, blue: 0.55), theme.secondary],
                                              startPoint: .top, endPoint: .bottom), lineWidth: 2))
             .overlay(alignment: .top) {
                 Capsule().fill(Color.white.opacity(0.5)).frame(width: 72, height: 2).padding(.top, 2)
