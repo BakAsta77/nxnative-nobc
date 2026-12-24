@@ -24,6 +24,10 @@ private struct LauncherTheme {
     let washBottom: Color
     let tagline: String
     let subtitle: String
+    /// Show the bundled per-title app icon as faded hero art behind the
+    /// launcher (Sword's icon is Zacian, its legendary). Code-only: the art
+    /// already ships in the bundle, no extra asset is added.
+    let heroArt: Bool
 
     static var current: LauncherTheme {
         switch ((info("DMGameTitleID") as? String) ?? "").uppercased() {
@@ -32,19 +36,52 @@ private struct LauncherTheme {
                                  secondary: Color(red: 0.98, green: 0.78, blue: 0.25),
                                  washTop: Color(red: 0.05, green: 0.13, blue: 0.30),
                                  washBottom: Color(red: 0.02, green: 0.04, blue: 0.10),
-                                 tagline: "A GALAR ADVENTURE AWAITS", subtitle: "Galar Region")
+                                 tagline: "A GALAR ADVENTURE AWAITS", subtitle: "Galar Region", heroArt: true)
         case "0100B8E016F76000":   // NieR Automata
             return LauncherTheme(accent: Color(red: 0.85, green: 0.72, blue: 0.45),
                                  secondary: Color(red: 0.75, green: 0.78, blue: 0.82),
                                  washTop: Color(red: 0.16, green: 0.14, blue: 0.10),
                                  washBottom: Color(red: 0.03, green: 0.03, blue: 0.03),
-                                 tagline: "GLORY TO MANKIND", subtitle: "YoRHa")
+                                 tagline: "GLORY TO MANKIND", subtitle: "YoRHa", heroArt: false)
         default:
             return LauncherTheme(accent: .blue, secondary: .gray,
                                  washTop: Color(red: 0.08, green: 0.09, blue: 0.14),
                                  washBottom: Color(red: 0.02, green: 0.02, blue: 0.04),
-                                 tagline: "READY TO PLAY", subtitle: "")
+                                 tagline: "READY TO PLAY", subtitle: "", heroArt: false)
         }
+    }
+}
+
+/// The bundled app icon, loaded once for the hero background. Asset-catalog
+/// icons are not reliably reachable by name, so try the icon file list from
+/// Info.plist, then the catalog name, then the loose AppIcon PNGs Xcode
+/// stages in the bundle root (largest first). Decoded a single time and
+/// drawn statically: no blur, material or shadow, so scrolling stays smooth.
+private enum LauncherArt {
+    static let icon: UIImage? = load()
+
+    private static func load() -> UIImage? {
+        if let icons = info("CFBundleIcons") as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String] {
+            for name in files.reversed() {
+                if let image = UIImage(named: name) { return image }
+            }
+        }
+        if let image = UIImage(named: "AppIcon") { return image }
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: Bundle.main.bundleURL, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        let pngs = urls.filter {
+            $0.lastPathComponent.hasPrefix("AppIcon") && $0.pathExtension.lowercased() == "png"
+        }.sorted {
+            let a = (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let b = (try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return a > b
+        }
+        for url in pngs {
+            if let image = UIImage(contentsOfFile: url.path) { return image }
+        }
+        return nil
     }
 }
 
@@ -391,7 +428,7 @@ private struct LauncherView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                heroBackground
+                heroBackground(size: geometry.size)
                 VStack(spacing: 0) {
                     topBar
                     if tab == "settings" {
@@ -473,13 +510,33 @@ private struct LauncherView: View {
     // MARK: - Cinematic launcher (per-title theme, hero, cards)
     //
     // Design: 8pt grid, one dominant action (PLAY), restraint everywhere
-    // else. The per-title app icon is the hero art, full-bleed across the
-    // whole screen under smooth scrims (no side panel, no hard edge);
-    // panels and cards share one glass treatment with hairline edges.
-    private var heroBackground: some View {
+    // else. For themed titles the bundled app icon (Sword: Zacian) is the
+    // hero art. It is drawn aspect-fit at 96% of the short screen side, so
+    // the whole square is always inside the safe area on every aspect —
+    // never zoomed or cropped — anchored trailing in landscape and top in
+    // portrait, feathered into the wash with a radial mask (no hard edge,
+    // no blur/material/shadow, so no scroll lag). Panels and cards share
+    // one glass treatment with hairline edges.
+    private func heroBackground(size: CGSize) -> some View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
+            if theme.heroArt, let icon = LauncherArt.icon {
+                let side = min(size.width, size.height) * 0.96
+                let landscape = size.width >= size.height
+                Image(uiImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: side, height: side)
+                    .mask(RadialGradient(colors: [.black, .black.opacity(0.85), .clear],
+                                         center: .center,
+                                         startRadius: side * 0.18, endRadius: side * 0.52))
+                    .opacity(tab == "settings" ? 0.30 : 0.55)
+                    .position(x: landscape ? size.width - side / 2 : size.width / 2,
+                              y: landscape ? size.height / 2 : side / 2 + 24)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             LinearGradient(stops: [
                 .init(color: .black.opacity(0.35), location: 0),
                 .init(color: .clear, location: 0.3),
