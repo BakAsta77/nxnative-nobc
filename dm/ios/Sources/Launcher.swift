@@ -186,6 +186,29 @@ private struct SwordHUDRow: View {
     }
 }
 
+/// Launcher hero animation (the slow Zacian glow/drift): a dedicated row, not
+/// launcher.json, since only the launcher reads it. Persists immediately as
+/// launcher.DM_LAUNCHER_ANIMATION (absent = on); Reduce Motion still wins.
+private struct LauncherAnimationRow: View {
+    @Binding var on: Bool
+    static var saved: Bool {
+        UserDefaults.standard.object(forKey: "launcher.DM_LAUNCHER_ANIMATION") as? Bool ?? true
+    }
+    var body: some View {
+        HStack(spacing: 12) {
+            RowLabel(icon: "sparkles", changed: !on, changedHelp: "Launcher animation off") {
+                HStack(spacing: 6) {
+                    Text("Launcher animation")
+                    InfoButton(title: "Launcher animation",
+                               text: "The slow glow and drift behind the launcher art. Turn it off for a still background; the system Reduce Motion setting also keeps it still.")
+                }
+            }
+            Spacer(minLength: 8)
+            Toggle("Launcher animation", isOn: $on).labelsHidden()
+        }
+    }
+}
+
 /// LANywhere Online Room: explicit Host (Generate Code in launcher; Play within 60s) vs Join (enter host's 6-letter code). Persists as
 /// launcher.DM_ROOM / launcher.DM_LANYWHERE / launcher.DM_ROOM_MODE;
 /// env.txt DM_ROOM/DM_NETWORK win.
@@ -411,6 +434,7 @@ private struct LauncherView: View {
     @State private var tab = "play"
     @State private var card = "multiplayer"
     @State private var heroGlow = false   // slow Zacian glow pulse (transform/opacity only)
+    @State private var animationOn = LauncherAnimationRow.saved
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let theme = LauncherTheme.current
 
@@ -498,6 +522,11 @@ private struct LauncherView: View {
         }
         .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
         .onChange(of: m.values["DM_ROTATION"]) { _, v in if let v { dm_rotation_set(v) } }
+        // FPS overlay persists the moment it is toggled (not only on Play), on or off;
+        // choose() stores it like Play does and an env-fixed value stays untouched
+        .onChange(of: m.values["DM_SHOW_FPS"]) { _, v in
+            if let v, let s = m.settings.first(where: { $0.env == "DM_SHOW_FPS" }) { m.choose(s, v) }
+        }
     }
 
     private func refreshCloudSaves() {
@@ -524,6 +553,13 @@ private struct LauncherView: View {
     // outside the scroll content, and Reduce Motion keeps it still. The
     // 96% sizing leaves headroom, so the scale/drift can never crop the
     // art on any aspect.
+    private func startHeroAnimation() {
+        guard theme.heroArt, animationOn, !reduceMotion, !heroGlow else { return }
+        withAnimation(.easeInOut(duration: 4).repeatForever(autoreverses: true)) {
+            heroGlow = true
+        }
+    }
+
     private func heroBackground(size: CGSize) -> some View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
@@ -566,11 +602,11 @@ private struct LauncherView: View {
             ], startPoint: .top, endPoint: .bottom)
         }
         .ignoresSafeArea()
-        .onAppear {
-            guard theme.heroArt, !reduceMotion, !heroGlow else { return }
-            withAnimation(.easeInOut(duration: 4).repeatForever(autoreverses: true)) {
-                heroGlow = true
-            }
+        .onAppear { startHeroAnimation() }
+        .onChange(of: animationOn) { _, on in
+            UserDefaults.standard.set(on, forKey: "launcher.DM_LAUNCHER_ANIMATION")
+            if on { startHeroAnimation() }
+            else { withAnimation(.easeInOut(duration: 0.3)) { heroGlow = false } }
         }
     }
 
@@ -777,6 +813,9 @@ private struct LauncherView: View {
                         )
                         if SwordHUDRow.isSword {
                             SwordHUDRow(choice: $hudChoice, fixedByEnv: m.fixed.contains("DM_HUD"))
+                        }
+                        if theme.heroArt {
+                            LauncherAnimationRow(on: $animationOn)
                         }
                     }
                     if PrewarmManifestUpdate.available || PrewarmUpload.available {

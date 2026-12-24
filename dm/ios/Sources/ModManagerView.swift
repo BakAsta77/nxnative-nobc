@@ -10,6 +10,8 @@ struct ModManagerView: View {
     @State private var notice: String?
     @State private var deleting: String?
     @State private var restoring = false
+    @State private var namingPreset = false
+    @State private var presetName = ""
     @State private var opened: [String] = []
     private let store = ModStore.current
 
@@ -47,6 +49,36 @@ struct ModManagerView: View {
                     Text("Installed Mods")
                 } footer: {
                     Text("Higher mods win when files overlap. Changes apply when you press Play.")
+                }
+                Section {
+                    ForEach(state.presetList) { preset in
+                        Button { run { try store.applyPreset(preset.name) } } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.name).foregroundStyle(.primary)
+                                    Text(preset.selection.enabled.isEmpty
+                                         ? "No mods enabled"
+                                         : preset.selection.enabled.joined(separator: ", "))
+                                        .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                if preset.selection == state.selection {
+                                    Image(systemName: "checkmark").foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                        .swipeActions {
+                            Button("Delete", role: .destructive) { run { try store.deletePreset(preset.name) } }
+                        }
+                    }
+                    if state.presetList.isEmpty { Text("No presets").foregroundStyle(.secondary) }
+                    Button { presetName = ""; namingPreset = true } label: {
+                        Label("Save Current as Preset", systemImage: "bookmark")
+                    }.disabled(state.order.isEmpty)
+                } header: {
+                    Text("Presets")
+                } footer: {
+                    Text("A preset saves which mods are on and their order. Tap one to apply it; swipe to delete.")
                 }
                 Section {
                     Button("Restore Original Files") { restoring = true }.disabled(state.enabled.isEmpty)
@@ -90,6 +122,13 @@ struct ModManagerView: View {
             Button("Delete \(name)", role: .destructive) { run { try store.delete(name) }; deleting = nil }
             Button("Cancel", role: .cancel) { deleting = nil }
         } message: { _ in Text("Only the installed copy will be removed.") }
+        .alert("Save Preset", isPresented: $namingPreset) {
+            TextField("Preset name", text: $presetName)
+            Button("Save") { run { try store.savePreset(presetName) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Saves the current mods and order. Using an existing name replaces that preset.")
+        }
         .confirmationDialog("Restore original files?", isPresented: $restoring, titleVisibility: .visible) {
             Button("Disable All Documents Mods") { change { $0.enabled = [] } }
             Button("Cancel", role: .cancel) {}

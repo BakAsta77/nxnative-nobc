@@ -6,10 +6,22 @@ struct ModSelection: Codable, Equatable {
     var enabled: [String] = []
 }
 
+// A named snapshot of the mod order + enabled set, so a whole setup swaps in one tap.
+struct ModPreset: Codable, Equatable, Identifiable {
+    var name: String
+    var selection: ModSelection
+    var id: String { name }
+}
+
 struct ModState: Codable {
     var order: [String] = []
     var enabled: [String] = []
     var previous: ModSelection?
+    var presets: [ModPreset]?   // optional: state files written before presets decode as none
+    var presetList: [ModPreset] {
+        get { presets ?? [] }
+        set { presets = newValue.isEmpty ? nil : newValue }
+    }
     var selection: ModSelection {
         get { ModSelection(order: order, enabled: enabled) }
         set { order = newValue.order; enabled = newValue.enabled }
@@ -73,6 +85,15 @@ struct ModStore {
         var seen = Set<String>()
         state.order = (oldOrder.filter { names.contains($0) } + names).filter { seen.insert($0).inserted }
         state.enabled = state.order.filter { state.enabled.contains($0) || !oldOrder.contains($0) }
+        // Presets keep only mods still installed; order follows the preset, then any newer mods after.
+        state.presetList = state.presetList.map { preset in
+            var p = preset
+            var kept = Set<String>()
+            p.selection.order = (p.selection.order.filter { names.contains($0) } + state.order)
+                .filter { kept.insert($0).inserted }
+            p.selection.enabled = p.selection.order.filter { p.selection.enabled.contains($0) }
+            return p
+        }
         return state
     }
 
@@ -99,10 +120,49 @@ struct ModStore {
         try write(state)
     }
 
+    static let maxPresets = 20
+
+    // Save the current order + enabled set under a name; the same name (any case) replaces that preset.
+    func savePreset(_ rawName: String) throws {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw ModError("Give the preset a name.") }
+        var state = try load()
+        var list = state.presetList
+        if let i = list.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) {
+            list[i] = ModPreset(name: name, selection: state.selection)
+        } else {
+            guard list.count < Self.maxPresets else { throw ModError("Preset limit reached (\(Self.maxPresets)). Delete one first.") }
+            list.append(ModPreset(name: name, selection: state.selection))
+        }
+        state.presetList = list
+        try write(state)
+    }
+
+    // Applying goes through change(), so Undo Last Change brings the old setup back.
+    func applyPreset(_ name: String) throws {
+        let state = try load()
+        guard let preset = state.presetList.first(where: { $0.name == name }) else {
+            throw ModError("Preset not found.")
+        }
+        try change(preset.selection)
+    }
+
+    func deletePreset(_ name: String) throws {
+        var state = try load()
+        state.presetList.removeAll { $0.name == name }
+        try write(state)
+    }
+
     func delete(_ name: String) throws {
         var state = try load()
         guard state.order.contains(name) else { throw ModError("Mod not found.") }
         state.enabled.removeAll { $0 == name }
+        state.presetList = state.presetList.map { preset in
+            var p = preset
+            p.selection.order.removeAll { $0 == name }
+            p.selection.enabled.removeAll { $0 == name }
+            return p
+        }
         state.previous = nil
         try write(state) // disable before moving the installed copy
         try fm.createDirectory(at: trash, withIntermediateDirectories: true)
