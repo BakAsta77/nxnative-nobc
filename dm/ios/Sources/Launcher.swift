@@ -56,7 +56,6 @@ private extension View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return background {
             shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.78))
-                .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
         }
         .overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
     }
@@ -250,7 +249,7 @@ private struct RoomCodeRow: View {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(mode == value ? Color.white : Color.white.opacity(0.55))
-                .frame(width: 64, height: 32)
+                .frame(minWidth: 56, maxWidth: 64, minHeight: 32, maxHeight: 32)
                 .background(Capsule().fill(mode == value ? theme.accent : Color.clear))
         }
         .buttonStyle(.plain)
@@ -271,7 +270,7 @@ private struct RoomCodeRow: View {
                                    text: "Play over the internet: Host taps Generate Code and shares it; Join enters that 6-letter code here. Host presses Play within 60 seconds of generating. Then Y-Comm Link Trade with the same trade code.")
                     }
                     Text(subtitle)
-                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1).minimumScaleFactor(0.8)
                 }
                 Spacer(minLength: 8)
                 Toggle("", isOn: $enabled).labelsHidden().disabled(fixedByEnv).tint(theme.accent)
@@ -300,7 +299,7 @@ private struct RoomCodeRow: View {
                                 .font(.system(size: 13, weight: .semibold)).lineLimit(1)
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 16).frame(height: 36)
+                        .padding(.horizontal, 12).frame(minHeight: 36, maxHeight: 36)
                         .background(Capsule().fill(theme.accent))
                     }
                     .buttonStyle(.plain)
@@ -312,7 +311,7 @@ private struct RoomCodeRow: View {
                         .kerning(2)
                         .foregroundStyle(.white)
                         .textInputAutocapitalization(.characters).autocorrectionDisabled()
-                        .multilineTextAlignment(.center).frame(width: 128, height: 36)
+                        .multilineTextAlignment(.center).frame(minWidth: 104, maxWidth: 128, minHeight: 36, maxHeight: 36)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.4)))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
@@ -479,11 +478,6 @@ private struct LauncherView: View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
-            Circle()
-                .fill(RadialGradient(colors: [theme.accent.opacity(0.28), .clear],
-                                     center: .center, startRadius: 0, endRadius: 320))
-                .frame(width: 640, height: 640)
-                .offset(x: 320, y: -220)
             LinearGradient(stops: [
                 .init(color: .black.opacity(0.35), location: 0),
                 .init(color: .clear, location: 0.3),
@@ -503,7 +497,7 @@ private struct LauncherView: View {
             .launcherGlass(radius: 24)
             Spacer(minLength: 8)
         }
-        .padding(.horizontal, 24).padding(.vertical, 12)
+        .padding(.horizontal, 20).padding(.vertical, 12)
     }
 
     private func tabButton(_ title: String, icon: String, value: String) -> some View {
@@ -518,8 +512,8 @@ private struct LauncherView: View {
         }.buttonStyle(.plain)
     }
 
-    private var heroTitle: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func heroTitle(compact: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
             HStack(spacing: 8) {
                 Rectangle().fill(theme.secondary).frame(width: 24, height: 2)
                 Text(theme.tagline)
@@ -527,9 +521,8 @@ private struct LauncherView: View {
                     .foregroundStyle(theme.secondary).lineLimit(1)
             }
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.system(size: 36, weight: .heavy, design: .rounded))
+                .font(.system(size: compact ? 32 : 36, weight: .heavy, design: .rounded))
                 .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.65)
-                .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
             HStack(spacing: 8) {
                 Circle().fill(roomEnabled ? Color.green : Color.white.opacity(0.4))
                     .frame(width: 8, height: 8)
@@ -540,7 +533,7 @@ private struct LauncherView: View {
                 Text("Version \((info("CFBundleShortVersionString") as? String) ?? "1.0")" + (theme.subtitle.isEmpty ? "" : "  •  " + theme.subtitle))
                     .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
             }
-            playButton.padding(.top, 8)
+            playButton(compact: compact).padding(.top, compact ? 4 : 8)
             if checking {
                 Button("Play Without It") { check += 1; go("offline") }
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.7))
@@ -555,15 +548,15 @@ private struct LauncherView: View {
             .launcherGlass(radius: 20)
     }
 
-    private func bottomCard(_ title: String, _ sub: String, _ icon: String, _ value: String) -> some View {
+    private func bottomCard(_ title: String, _ sub: String, _ icon: String, _ value: String, compact: Bool = false) -> some View {
         Button {
             card = value
             if value == "mods" { showingMods = true }
                     } label: {
-            VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
                 Image(systemName: icon)
                     .font(.system(size: 16, weight: .semibold)).foregroundStyle(theme.accent)
-                    .frame(width: 36, height: 36)
+                    .frame(width: compact ? 32 : 36, height: compact ? 32 : 36)
                     .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(theme.accent.opacity(0.16)))
                     .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -578,8 +571,8 @@ private struct LauncherView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 92, alignment: .topLeading)
+            .padding(compact ? 12 : 14)
+            .frame(maxWidth: .infinity, minHeight: compact ? 60 : 72, alignment: .leading)
             .launcherGlass(radius: 18)
             .overlay(alignment: .topTrailing) {
                 Image(systemName: "chevron.right")
@@ -593,34 +586,38 @@ private struct LauncherView: View {
 
     private var bottomCards: some View {
         HStack(spacing: 12) {
-            bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer")
-            bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods")
+            bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: true)
+            bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: true)
         }
     }
 
     private func playLandscape(_ width: CGFloat) -> some View {
-        VStack(spacing: 16) {
-            HStack(alignment: .bottom, spacing: 20) {
-                heroTitle.frame(width: min(340, width * 0.4), alignment: .leading)
-                Spacer(minLength: 0)
-                roomPanel.frame(width: min(368, width * 0.45))
+        // Scrollable so short landscape heights (incl. host-code row) can
+        // never crop the title/cards off-screen; compact sizing fits a
+        // typical phone landscape height without scrolling.
+        ScrollView {
+            VStack(spacing: 12) {
+                HStack(alignment: .bottom, spacing: 20) {
+                    heroTitle(compact: true).frame(width: min(340, width * 0.4), alignment: .leading)
+                    Spacer(minLength: 0)
+                    roomPanel.frame(width: min(368, width * 0.45))
+                }
+                bottomCards
             }
-            .frame(maxHeight: .infinity, alignment: .bottom)
-            bottomCards
+            .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 12)
         }
-        .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 16)
     }
 
     private var playPortrait: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                heroTitle
+                heroTitle()
                 roomPanel
                 HStack(spacing: 12) {
                     bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer")
                     bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods")
                 }
-            }.padding(24)
+            }.padding(.horizontal, 20).padding(.vertical, 16)
         }
     }
 
@@ -643,7 +640,7 @@ private struct LauncherView: View {
                 Text("Settings").font(.headline).foregroundStyle(.white)
                 Spacer()
             }
-            .padding(.horizontal, 24).padding(.vertical, 12)
+            .padding(.horizontal, 20).padding(.vertical, 12)
             ScrollView {
                 VStack(spacing: 12) {
                     Box(inset: false) {
@@ -679,7 +676,7 @@ private struct LauncherView: View {
                     }
                 }
                 .frame(maxWidth: 760)
-                .padding(.horizontal, 24).padding(.vertical, 16)
+                .padding(.horizontal, 20).padding(.vertical, 16)
                 .frame(maxWidth: .infinity)
             }
         }
@@ -695,7 +692,7 @@ private struct LauncherView: View {
                 Text("Advanced settings").font(.headline).lineLimit(1)
                 Spacer(minLength: 8)
             }
-            .padding(.horizontal, 24).padding(.vertical, 12)
+            .padding(.horizontal, 20).padding(.vertical, 12)
             .foregroundStyle(.white)
             ScrollView {
                 AdvancedSettingsContent(m: m)
@@ -705,7 +702,7 @@ private struct LauncherView: View {
         }
     }
 
-    @ViewBuilder var playButton: some View {
+    @ViewBuilder func playButton(compact: Bool = false) -> some View {
         Button(action: start) {
             HStack(spacing: 16) {
                 ZStack {
@@ -722,12 +719,11 @@ private struct LauncherView: View {
                     .font(.system(size: 15, weight: .bold)).foregroundStyle(.white.opacity(0.8))
             }
             .padding(.horizontal, 16)
-            .frame(maxWidth: 320, minHeight: 56, maxHeight: 56)
+            .frame(maxWidth: 320, minHeight: compact ? 48 : 56, maxHeight: compact ? 48 : 56)
             .background(Capsule().fill(LinearGradient(
                 colors: [theme.accent.opacity(0.85), theme.accent, theme.washTop],
                 startPoint: .leading, endPoint: .trailing)))
             .overlay(Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
-            .shadow(color: theme.accent.opacity(0.55), radius: 20, y: 8)
         }.buttonStyle(.plain).disabled(checking).opacity(checking ? 0.7 : 1)
         if checking {
             HStack(spacing: 8) {

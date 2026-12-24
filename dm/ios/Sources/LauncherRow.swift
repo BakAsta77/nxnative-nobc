@@ -92,11 +92,8 @@ struct Box<Rows: View>: View {
         #else
         .background {
             let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-            ZStack {
-                shape.fill(.ultraThinMaterial)
-                shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.62))
-            }
-            .shadow(color: .black.opacity(0.3), radius: 20, y: 10)
+            // Solid fill, no material blur/shadow: settings scroll stays smooth.
+            shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.82))
         }
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
             .strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
@@ -143,7 +140,6 @@ struct GameIcon: View {
         .frame(width: side, height: side)
         .clipShape(shape)
         .overlay(shape.strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.13), radius: side / 26, y: side / 70)
         .accessibilityHidden(true)
     }
 }
