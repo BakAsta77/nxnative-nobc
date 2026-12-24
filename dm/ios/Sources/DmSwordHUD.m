@@ -64,6 +64,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 @property (nonatomic) UILabel *opacityValue;
 @property (nonatomic) UISegmentedControl *stickSeg;
 @property (nonatomic) NSArray<NSNumber *> *stickHome;
+@property (nonatomic) UIImpactFeedbackGenerator *touchFeedback; // press-edge haptic, mirrors DmGamepad classic HUD
 - (void)syncEditControls;
 - (void)cancelEditing;
 - (void)endEditing;
@@ -80,6 +81,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         _hudOpacity = [ud0 objectForKey:kOpacityKey] ? MIN(MAX([ud0 doubleForKey:kOpacityKey], 0.25), 1.0) : 1.0;
         _floatingStick = [ud0 boolForKey:kFloatingKey];
         _touchButton = [NSMutableDictionary dictionary];
+        _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [_touchFeedback prepare];
         _pressed = [NSMutableSet set];
         _pos = [NSMutableDictionary dictionary];
         [self loadLayout];
@@ -218,21 +221,21 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     CGContextAddEllipseInRect(ctx, r); CGContextClip(ctx);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGFloat locs[] = {0, 0.55, 1};
-    NSArray *cols = @[(id)[UIColor colorWithRed:0.55 green:0.75 blue:1.0 alpha:(pressed ? 0.55 : 0.34) * op].CGColor,
-                      (id)[UIColor colorWithRed:0.10 green:0.22 blue:0.45 alpha:(pressed ? 0.62 : 0.42) * op].CGColor,
-                      (id)[UIColor colorWithRed:0.03 green:0.07 blue:0.18 alpha:(pressed ? 0.70 : 0.52) * op].CGColor];
+    NSArray *cols = @[(id)[UIColor colorWithRed:0.55 green:0.75 blue:1.0 alpha:(pressed ? 0.80 : 0.34) * op].CGColor,
+                      (id)[UIColor colorWithRed:0.10 green:0.22 blue:0.45 alpha:(pressed ? 0.85 : 0.42) * op].CGColor,
+                      (id)[UIColor colorWithRed:0.03 green:0.07 blue:0.18 alpha:(pressed ? 0.90 : 0.52) * op].CGColor];
     CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, locs);
     CGContextDrawLinearGradient(ctx, grad, CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)),
                                 CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)), 0);
     CGGradientRelease(grad); CGColorSpaceRelease(cs);
     // top gloss highlight
-    [[UIColor.whiteColor colorWithAlphaComponent:(pressed ? 0.50 : 0.34) * op] setFill];
+    [[UIColor.whiteColor colorWithAlphaComponent:(pressed ? 0.65 : 0.34) * op] setFill];
     CGContextFillEllipseInRect(ctx, CGRectMake(r.origin.x + r.size.width * 0.16,
                                                r.origin.y + r.size.height * 0.07,
                                                r.size.width * 0.68, r.size.height * 0.34));
     CGContextRestoreGState(ctx);
     [[UIColor colorWithRed:0.65 green:0.85 blue:1.0 alpha:(pressed ? 1.0 : 0.85) * op] setStroke];
-    CGContextSetLineWidth(ctx, MAX(1.5, r.size.width * 0.022));
+    CGContextSetLineWidth(ctx, MAX(1.5, r.size.width * (pressed ? 0.040 : 0.022)));
     CGContextStrokeEllipseInRect(ctx, CGRectInset(r, 1, 1));
     [[UIColor.whiteColor colorWithAlphaComponent:0.35 * op] setStroke];
     CGContextSetLineWidth(ctx, 1);
@@ -316,14 +319,23 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         DmSwordHUDButton b = kDefs[i].button;
         CGRect r = [self rectForName:name in:safe];
         BOOL pressed = [self.pressed containsObject:@(b)];
+        // Press feedback must read around the fingertip covering the
+        // button: shrink the face (press-down) and ring the original
+        // outline bright. Alpha-only was invisible under a finger.
+        CGRect face = pressed ? CGRectInset(r, r.size.width * 0.045, r.size.height * 0.045) : r;
         if (b == DmSwordHUDButtonA) {
-            [self drawPokeBallA:r pressed:pressed ctx:ctx];
+            [self drawPokeBallA:face pressed:pressed ctx:ctx];
         } else {
-            [self drawGlassCircle:r pressed:pressed ctx:ctx];
+            [self drawGlassCircle:face pressed:pressed ctx:ctx];
             NSString *g = [self glyphForButton:b];
-            [self drawText:g centredIn:r
-                      size:r.size.width * (g.length > 1 ? 0.30 : 0.38)
+            [self drawText:g centredIn:face
+                      size:face.size.width * (g.length > 1 ? 0.30 : 0.38)
                      color:UIColor.whiteColor];
+        }
+        if (pressed) {
+            [[UIColor colorWithRed:0.45 green:0.80 blue:1.0 alpha:0.95 * self.hudOpacity] setStroke];
+            CGContextSetLineWidth(ctx, MAX(2.5, r.size.width * 0.035));
+            CGContextStrokeEllipseInRect(ctx, CGRectInset(r, -2, -2));
         }
     }
     if (self.editing) { // dashed outline on everything draggable
@@ -487,6 +499,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 - (void)setButton:(DmSwordHUDButton)b pressed:(BOOL)p {
     if (p == [self.pressed containsObject:@(b)]) return;
     if (p) [self.pressed addObject:@(b)]; else [self.pressed removeObject:@(b)];
+    if (p) { [self.touchFeedback impactOccurredWithIntensity:0.6]; [self.touchFeedback prepare]; }
     [self.delegate swordHUD:self button:b pressed:p];
     [self setNeedsDisplay];
 }
@@ -524,10 +537,10 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
             self.stickHome = [self.pos[kStick] copy];
             self.pos[kStick][0] = @((p.x - safe.origin.x) / safe.size.width);
             self.pos[kStick][1] = @((p.y - safe.origin.y) / safe.size.height);
-            self.stickTouch = t; [self updateStick:t];
+            self.stickTouch = t; [self.touchFeedback impactOccurredWithIntensity:0.4]; [self.touchFeedback prepare]; [self updateStick:t];
         } else if (!self.stickTouch &&
             hypot(p.x - CGRectGetMidX(joy), p.y - CGRectGetMidY(joy)) <= joy.size.width / 2 + 36) {
-            self.stickTouch = t; [self updateStick:t];
+            self.stickTouch = t; [self.touchFeedback impactOccurredWithIntensity:0.4]; [self.touchFeedback prepare]; [self updateStick:t];
         } else if (!self.cameraTouch && p.x > self.bounds.size.width * 0.45) {
             self.cameraTouch = t; self.cameraStart = p; // R-stick swipe
         }
