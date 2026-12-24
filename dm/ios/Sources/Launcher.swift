@@ -55,11 +55,8 @@ private extension View {
     func launcherGlass(radius: CGFloat = 20) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return background {
-            ZStack {
-                shape.fill(.ultraThinMaterial)
-                shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.62))
-            }
-            .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
+            shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.78))
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
         }
         .overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
     }
@@ -482,21 +479,6 @@ private struct LauncherView: View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
-            if let icon = appIcon() {
-                // Full-bleed art under smooth scrims: no side panel, so no
-                // hard vertical edge where the art used to start.
-                Image(uiImage: icon)
-                    .resizable().interpolation(.high).scaledToFill()
-                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-                    .clipped()
-                    .saturation(1.08)
-                LinearGradient(stops: [
-                    .init(color: theme.washBottom.opacity(0.94), location: 0),
-                    .init(color: theme.washBottom.opacity(0.72), location: 0.38),
-                    .init(color: theme.washBottom.opacity(0.28), location: 0.68),
-                    .init(color: .clear, location: 1),
-                ], startPoint: .leading, endPoint: .trailing)
-            }
             Circle()
                 .fill(RadialGradient(colors: [theme.accent.opacity(0.28), .clear],
                                      center: .center, startRadius: 0, endRadius: 320))
@@ -577,8 +559,7 @@ private struct LauncherView: View {
         Button {
             card = value
             if value == "mods" { showingMods = true }
-            else if value == "controls" || value == "graphics" { tab = "settings" }
-        } label: {
+                    } label: {
             VStack(alignment: .leading, spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 16, weight: .semibold)).foregroundStyle(theme.accent)
@@ -613,8 +594,6 @@ private struct LauncherView: View {
     private var bottomCards: some View {
         HStack(spacing: 12) {
             bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer")
-            bottomCard("Controls", "Touch layout", "gamecontroller.fill", "controls")
-            bottomCard("Graphics", "Quality · FPS", "display", "graphics")
             bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods")
         }
     }
@@ -639,10 +618,6 @@ private struct LauncherView: View {
                 roomPanel
                 HStack(spacing: 12) {
                     bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer")
-                    bottomCard("Controls", "Touch layout", "gamecontroller.fill", "controls")
-                }
-                HStack(spacing: 12) {
-                    bottomCard("Graphics", "Quality · FPS", "display", "graphics")
                     bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods")
                 }
             }.padding(24)
@@ -667,11 +642,6 @@ private struct LauncherView: View {
             HStack(spacing: 12) {
                 Text("Settings").font(.headline).foregroundStyle(.white)
                 Spacer()
-                Button(action: openAdvanced) {
-                    Label("Advanced", systemImage: "slider.horizontal.3")
-                        .font(.system(size: 14, weight: .semibold))
-                }
-                .buttonStyle(.borderedProminent).tint(theme.accent)
             }
             .padding(.horizontal, 24).padding(.vertical, 12)
             ScrollView {
@@ -820,12 +790,6 @@ private struct LauncherView: View {
         play()
     }
 
-    private func appIcon() -> UIImage? {
-        if let i = UIImage(named: "AppIcon") { return i }
-        guard let icons = info("CFBundleIcons") as? [String: Any], let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
-              let files = primary["CFBundleIconFiles"] as? [String], let last = files.last else { return nil }
-        return UIImage(named: last)
-    }
 }
 
 // Shows the launcher over the root view controller and calls done once the settings are in the environment; false (done is not called) when there is no launcher
