@@ -10,6 +10,33 @@ import os
 
 private func info(_ key: String) -> Any? { Bundle.main.object(forInfoDictionaryKey: key) }
 
+/// Per-title launcher theme: each ported app gets its own accent, secondary
+/// colour and background wash, keyed by title ID (DMGameTitleID in Info.plist).
+/// The app icon itself is already per-title (bundle AppIcon); the theme rings
+/// it in the accent and tints Play, toggles, pickers and links to match.
+/// Add a title by adding one case below; unknown titles keep the neutral
+/// Switch-style default. Sword is the first themed title (Zacian blue + gold
+/// on a deep navy wash).
+private struct LauncherTheme {
+    let accent: Color
+    let secondary: Color
+    let washTop: Color
+    let washBottom: Color
+
+    static var current: LauncherTheme {
+        switch ((info("DMGameTitleID") as? String) ?? "").uppercased() {
+        case "0100ABF008968000":   // Pokemon Sword
+            return LauncherTheme(accent: Color(red: 0.16, green: 0.55, blue: 1.00),
+                                 secondary: Color(red: 0.98, green: 0.78, blue: 0.25),
+                                 washTop: Color(red: 0.05, green: 0.13, blue: 0.30),
+                                 washBottom: Color(red: 0.02, green: 0.04, blue: 0.10))
+        default:
+            return LauncherTheme(accent: .blue, secondary: .gray,
+                                 washTop: .clear, washBottom: .clear)
+        }
+    }
+}
+
 /// Cloud saves: an iCloud Drive folder shared with the Mac app (chosen in its settings window's
 /// Cloud saves row too). The host brings the save in from there when the game starts and
 /// sends it there after each save (dm/host/save_sync.h); the folder is a bookmark (CloudSaves.m).
@@ -183,46 +210,58 @@ private struct RoomCodeRow: View {
     @State private var creating = false
     @State private var createFailed = false
     var body: some View {
-        HStack(spacing: 12) {
-            RowLabel(icon: "wifi", changed: enabled, changedHelp: "Online room on") {
-                HStack(spacing: 6) {
-                    Text("Online Room")
-                    InfoButton(title: "Online Room",
-                               text: "Play over the internet: Host taps Generate Code and shares it; Join enters that 6-letter code here. Host presses Play within 60 seconds of generating. Then Y-Comm Link Trade with the same trade code.")
-                }
-                Text(fixedByEnv ? "Set by env.txt (DM_ROOM)" : (mode == "host" ? (hostCode.map { "Room code: \($0) — Play within 60s" } ?? (createFailed ? "Could not create room, try again" : "Host: tap Generate Code")) : "Join: enter host's 6-letter code"))
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 8)
-            Picker("Room mode", selection: $mode) {
-                Text("Host").tag("host")
-                Text("Join").tag("join")
-            }
-            .pickerStyle(.segmented).fixedSize().disabled(fixedByEnv || !enabled)
-            if mode == "host" {
-                if let hostCode {
-                    Text(hostCode).font(.headline.monospaced()).textSelection(.enabled)
-                    Button("Copy") { UIPasteboard.general.string = hostCode }.disabled(fixedByEnv || !enabled)
-                }
-                Button(creating ? "Creating…" : (hostCode == nil ? "Generate Code" : "New Code")) {
-                    creating = true; createFailed = false
-                    RoomCodeRow.createHostRoom { code in
-                        creating = false; hostCode = code; createFailed = code == nil
-                        if code != nil { enabled = true }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                RowLabel(icon: "wifi", changed: enabled, changedHelp: "Online room on") {
+                    HStack(spacing: 6) {
+                        Text("Online Room").lineLimit(1).fixedSize()
+                        InfoButton(title: "Online Room",
+                                   text: "Play over the internet: Host taps Generate Code and shares it; Join enters that 6-letter code here. Host presses Play within 60 seconds of generating. Then Y-Comm Link Trade with the same trade code.")
                     }
-                }.disabled(fixedByEnv || creating)
+                    Text(fixedByEnv ? "Set by env.txt (DM_ROOM)" : (mode == "host" ? (hostCode != nil ? "Share the code, then Play within 60s" : (createFailed ? "Could not create room, try again" : "Tap Generate Code, share it, then Play")) : "Enter the host's 6-letter code"))
+                        .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: $enabled).labelsHidden().disabled(fixedByEnv)
             }
-            if mode == "join" {
-            TextField("CODE", text: $code)
-                .textInputAutocapitalization(.characters).autocorrectionDisabled()
-                .multilineTextAlignment(.center).frame(width: 92)
-                .textFieldStyle(.roundedBorder).disabled(fixedByEnv || !enabled)
-                .onChange(of: code) { _, v in
-                    let clean = String(v.uppercased().filter { $0.isLetter || $0.isNumber }.prefix(6))
-                    if clean != v { code = clean }
+            HStack(spacing: 10) {
+                Picker("Room mode", selection: $mode) {
+                    Text("Host").tag("host")
+                    Text("Join").tag("join")
+                }
+                .pickerStyle(.segmented).frame(width: 150).disabled(fixedByEnv || !enabled)
+                Spacer(minLength: 8)
+                if mode == "host" {
+                    if let hostCode {
+                        Text(hostCode)
+                            .font(.system(.title2, design: .monospaced).weight(.bold))
+                            .kerning(2).foregroundStyle(.tint).lineLimit(1).fixedSize()
+                            .textSelection(.enabled)
+                        Button("Copy") { UIPasteboard.general.string = hostCode }
+                            .buttonStyle(.bordered).controlSize(.small).lineLimit(1).fixedSize()
+                            .disabled(fixedByEnv || !enabled)
+                    }
+                    Button(creating ? "Creating…" : (hostCode == nil ? "Generate Code" : "New Code")) {
+                        creating = true; createFailed = false
+                        RoomCodeRow.createHostRoom { code in
+                            creating = false; hostCode = code; createFailed = code == nil
+                            if code != nil { enabled = true }
+                        }
+                    }
+                    .buttonStyle(.bordered).controlSize(.small).lineLimit(1).fixedSize()
+                    .disabled(fixedByEnv || creating)
+                } else {
+                    TextField("CODE", text: $code)
+                        .font(.system(.title3, design: .monospaced).weight(.semibold))
+                        .textInputAutocapitalization(.characters).autocorrectionDisabled()
+                        .multilineTextAlignment(.center).frame(width: 132)
+                        .textFieldStyle(.roundedBorder).disabled(fixedByEnv || !enabled)
+                        .onChange(of: code) { _, v in
+                            let clean = String(v.uppercased().filter { $0.isLetter || $0.isNumber }.prefix(6))
+                            if clean != v { code = clean }
+                        }
                 }
             }
-            Toggle("", isOn: $enabled).labelsHidden().disabled(fixedByEnv)
         }
     }
 }
@@ -245,6 +284,7 @@ private struct LauncherView: View {
     @State private var roomMode = RoomCodeRow.savedMode
     @State private var roomCode = RoomCodeRow.savedCode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let theme = LauncherTheme.current
 
     private static let publisher: String? = LauncherPublisher.read()
 
@@ -277,7 +317,14 @@ private struct LauncherView: View {
                 }
             }
         }
-        .background(Surface.ground.ignoresSafeArea())
+        .background {
+            ZStack {
+                Surface.ground
+                LinearGradient(colors: [theme.washTop.opacity(0.55), theme.washBottom.opacity(0.35)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }.ignoresSafeArea()
+        }
+        .tint(theme.accent)
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showingMods) { ModManagerView() }
         // Native fileImporter above the landscape/portrait split: presents UIDocumentPickerViewController directly (not embedded as a child of a SwiftUI sheet host), avoids per-row Section modifiers (LNPANDY/NX2Apple#315), and keeps picker identity across orientation changes (seedds/nxnative#3278).
@@ -340,13 +387,15 @@ private struct LauncherView: View {
     private func header(icon size: CGFloat) -> some View {
         VStack(spacing: size > 72 ? 14 : 8) {
             GameIcon(art: appIcon().map { Image(uiImage: $0) }, side: size)
+                .overlay(RoundedRectangle(cornerRadius: size * 0.075, style: .continuous)
+                    .stroke(theme.accent.opacity(0.6), lineWidth: 2))
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
                 .font(.system(.title, design: .rounded).weight(.bold)).multilineTextAlignment(.center).lineLimit(3)
             Text(([Self.publisher] + ["Ver. \((info("CFBundleShortVersionString") as? String) ?? "1.0")"]).compactMap { $0 }.joined(separator: " · "))
                 .font(.callout).foregroundStyle(.secondary).lineLimit(1)
             playButton
             Button { showingMods = true } label: { Label("Game Mods", systemImage: "square.stack.3d.up") }
-                .buttonStyle(.bordered)
+                .buttonStyle(.bordered).tint(theme.secondary)
         }
     }
 
