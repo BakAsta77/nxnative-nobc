@@ -91,10 +91,32 @@ private enum LauncherArt {
 private extension View {
     func launcherGlass(radius: CGFloat = 20) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let theme = LauncherTheme.current
         return background {
-            shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.78))
+            shape.fill(LinearGradient(colors: [Color(red: 0.04, green: 0.10, blue: 0.24).opacity(0.92),
+                                               Color(red: 0.01, green: 0.03, blue: 0.09).opacity(0.94)],
+                                      startPoint: .topLeading, endPoint: .bottomTrailing))
         }
-        .overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+        .overlay(shape.strokeBorder(LinearGradient(colors: [theme.secondary.opacity(0.55),
+                                                            Color.white.opacity(0.14),
+                                                            theme.accent.opacity(0.35)],
+                                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                                    lineWidth: 1))
+        .overlay(alignment: .top) {
+            Capsule().fill(Color.white.opacity(0.35))
+                .frame(width: 44, height: 2).padding(.top, 1)
+        }
+    }
+}
+
+/// Press feedback for launcher buttons: a quick scale + dim, no shadow or
+/// blur, so taps feel alive and scrolling never pays for it.
+private struct LauncherPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(.snappy(duration: 0.16, extraBounce: 0), value: configuration.isPressed)
     }
 }
 
@@ -305,14 +327,28 @@ private struct RoomCodeRow: View {
     }
 
     private func segment(_ title: String, _ value: String) -> some View {
-        Button { mode = value } label: {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(mode == value ? Color.white : Color.white.opacity(0.55))
-                .frame(minWidth: 52, maxWidth: 64, minHeight: 32, maxHeight: 32)
-                .background(Capsule().fill(mode == value ? theme.accent : Color.clear))
+        let selected = mode == value
+        return Button { mode = value } label: {
+            HStack(spacing: 6) {
+                Image(systemName: value == "host" ? "person.badge.plus" : "arrow.right.circle")
+                    .font(.system(size: 12, weight: .bold))
+                Text(title).font(.system(size: 14, weight: .bold))
+            }
+            .foregroundStyle(selected ? (value == "host" ? Color(red: 0.16, green: 0.10, blue: 0.01) : Color.white)
+                                      : Color.white.opacity(0.6))
+            .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(selected ? (value == "host"
+                    ? LinearGradient(colors: [Color(red: 1, green: 0.85, blue: 0.38), theme.secondary],
+                                     startPoint: .top, endPoint: .bottom)
+                    : LinearGradient(colors: [theme.accent, theme.washTop],
+                                     startPoint: .top, endPoint: .bottom))
+                    : LinearGradient(colors: [Color.white.opacity(0.06), Color.white.opacity(0.06)],
+                                     startPoint: .top, endPoint: .bottom)))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(selected ? Color.white.opacity(0.45) : Color.white.opacity(0.14), lineWidth: 1))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LauncherPressStyle())
         .disabled(fixedByEnv || !enabled)
     }
 
@@ -321,7 +357,7 @@ private struct RoomCodeRow: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Circle().fill(enabled ? Color.green : Color.white.opacity(0.35))
+                        Circle().fill(theme.secondary)
                             .frame(width: 8, height: 8)
                         Text("Online Room")
                             .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
@@ -333,18 +369,21 @@ private struct RoomCodeRow: View {
                         .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1).minimumScaleFactor(0.8)
                 }
                 Spacer(minLength: 8)
+                HStack(spacing: 5) {
+                    Circle().fill(enabled ? Color.green : Color.white.opacity(0.3)).frame(width: 7, height: 7)
+                    Text(enabled ? "ONLINE" : "OFF")
+                        .font(.system(size: 10, weight: .bold)).tracking(1)
+                        .foregroundStyle(enabled ? Color.green : Color.white.opacity(0.5))
+                }
                 Toggle("", isOn: $enabled).labelsHidden().disabled(fixedByEnv).tint(theme.accent)
             }
             HStack(spacing: 8) {
-                HStack(spacing: 4) {
-                    segment("Host", "host")
-                    segment("Join", "join")
-                }
-                .padding(4)
-                .background(Capsule().fill(Color.black.opacity(0.4)))
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
-                .opacity(enabled ? 1 : 0.45)
-                Spacer(minLength: 8)
+                segment("Host", "host")
+                segment("Join", "join")
+            }
+            .opacity(enabled ? 1 : 0.45)
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
                 if mode == "host" {
                     Button {
                         creating = true; createFailed = false
@@ -359,10 +398,11 @@ private struct RoomCodeRow: View {
                                 .font(.system(size: 13, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 12).frame(minHeight: 36, maxHeight: 36)
-                        .background(Capsule().fill(theme.accent))
+                        .padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(LinearGradient(colors: [theme.accent, theme.washTop], startPoint: .leading, endPoint: .trailing)))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.secondary.opacity(0.6), lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(LauncherPressStyle())
                     .disabled(fixedByEnv || creating)
                     .opacity(fixedByEnv || creating ? 0.5 : 1)
                 } else {
@@ -371,7 +411,7 @@ private struct RoomCodeRow: View {
                         .kerning(2)
                         .foregroundStyle(.white)
                         .textInputAutocapitalization(.characters).autocorrectionDisabled()
-                        .multilineTextAlignment(.center).frame(minWidth: 96, maxWidth: 128, minHeight: 36, maxHeight: 36)
+                        .multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.4)))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
@@ -386,7 +426,7 @@ private struct RoomCodeRow: View {
             if mode == "host", let hostCode {
                 HStack(spacing: 12) {
                     Text(hostCode)
-                        .font(.system(size: 22, weight: .bold, design: .monospaced))
+                        .font(.system(size: 30, weight: .heavy, design: .monospaced))
                         .kerning(3).foregroundStyle(.white).lineLimit(1)
                         .textSelection(.enabled)
                     Spacer(minLength: 8)
@@ -653,41 +693,68 @@ private struct LauncherView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 16) {
-            HStack(spacing: 4) {
-                tabButton("PLAY", icon: "play.fill", value: "play")
-                tabButton("SETTINGS", icon: "gearshape.fill", value: "settings")
-            }
-            .padding(4)
-            .launcherGlass(radius: 24)
+        HStack(alignment: .bottom, spacing: 20) {
+            tabButton("PLAY", value: "play")
+            tabButton("SETTINGS", value: "settings")
             Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                Circle().fill(roomEnabled ? Color.green : theme.secondary).frame(width: 7, height: 7)
+                Text(roomEnabled ? "ONLINE" : "TOUCH READY")
+                    .font(.system(size: 10, weight: .bold)).tracking(1.5)
+                    .foregroundStyle(.white.opacity(0.75)).lineLimit(1).minimumScaleFactor(0.7)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .launcherGlass(radius: 14)
         }
-        .padding(.horizontal, 20).padding(.vertical, 12)
+        .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 6)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(LinearGradient(colors: [theme.secondary.opacity(0.7), theme.accent.opacity(0.25), .clear],
+                                             startPoint: .leading, endPoint: .trailing))
+                .frame(height: 1).padding(.horizontal, 24)
+        }
     }
 
-    private func tabButton(_ title: String, icon: String, value: String) -> some View {
-        Button { tab = value } label: {
-            HStack(spacing: 6) {
-                Image(systemName: icon).font(.system(size: 11, weight: .bold))
-                Text(title).font(.system(size: 13, weight: .bold)).tracking(1)
+    private func tabButton(_ title: String, value: String) -> some View {
+        let selected = tab == value
+        return Button {
+            if reduceMotion { tab = value }
+            else { withAnimation(.snappy(duration: 0.24, extraBounce: 0)) { tab = value } }
+        } label: {
+            VStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 19, weight: .heavy, design: .rounded)).italic().tracking(1)
+                    .foregroundStyle(selected ? Color.white : Color.white.opacity(0.45))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                ZStack {
+                    Capsule().fill(selected ? theme.secondary : Color.clear).frame(height: 3)
+                    if selected {
+                        Rectangle().fill(theme.secondary).frame(width: 7, height: 7)
+                            .rotationEffect(.degrees(45)).offset(y: 2)
+                    }
+                }
             }
-            .foregroundStyle(tab == value ? Color.white : Color.white.opacity(0.6))
-            .padding(.horizontal, 16).frame(height: 32)
-            .background(Capsule().fill(tab == value ? theme.accent : Color.clear))
-        }.buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+        }.buttonStyle(LauncherPressStyle())
     }
 
     private func heroTitle(compact: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: compact ? 6 : 8) {
-            HStack(spacing: 8) {
-                Rectangle().fill(theme.secondary).frame(width: 24, height: 2)
+            HStack(spacing: 10) {
+                Rectangle().fill(LinearGradient(colors: [.clear, theme.secondary],
+                                                startPoint: .leading, endPoint: .trailing))
+                    .frame(width: 28, height: 2)
                 Text(theme.tagline)
-                    .font(.system(size: 11, weight: .bold)).tracking(2.5)
-                    .foregroundStyle(theme.secondary).lineLimit(1).minimumScaleFactor(0.7)
+                    .font(.system(size: 11, weight: .bold)).tracking(3)
+                    .foregroundStyle(Color(red: 0.72, green: 0.85, blue: 1)).lineLimit(1).minimumScaleFactor(0.65)
+                Rectangle().fill(LinearGradient(colors: [theme.secondary, .clear],
+                                                startPoint: .leading, endPoint: .trailing))
+                    .frame(width: 28, height: 2)
             }
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.system(size: compact ? 32 : 36, weight: .heavy, design: .rounded))
-                .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.65)
+                .font(.system(size: compact ? 40 : 46, weight: .heavy, design: .rounded)).italic()
+                .foregroundStyle(LinearGradient(colors: [.white, Color(red: 0.78, green: 0.88, blue: 1), theme.accent],
+                                                startPoint: .top, endPoint: .bottom))
+                .lineLimit(1).minimumScaleFactor(0.55)
             HStack(spacing: 8) {
                 Circle().fill(roomEnabled ? Color.green : Color.white.opacity(0.4))
                     .frame(width: 8, height: 8)
@@ -718,37 +785,35 @@ private struct LauncherView: View {
             card = value
             if value == "mods" { showingMods = true }
             if value == "cheats" { showingCheats = true }
-                    } label: {
-            HStack(spacing: 12) {
+        } label: {
+            VStack(alignment: .leading, spacing: compact ? 4 : 6) {
                 Image(systemName: icon)
-                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(theme.accent)
-                    .frame(width: compact ? 32 : 36, height: compact ? 32 : 36)
-                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(theme.accent.opacity(0.16)))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(theme.accent.opacity(0.3), lineWidth: 1))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                    Text(sub)
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
-                        .lineLimit(1).minimumScaleFactor(0.8)
+                    .font(.system(size: compact ? 22 : 26, weight: .semibold))
+                    .foregroundStyle(LinearGradient(colors: [Color(red: 0.65, green: 0.85, blue: 1), theme.accent],
+                                                    startPoint: .top, endPoint: .bottom))
+                    .frame(height: compact ? 26 : 32)
+                Text(title.uppercased())
+                    .font(.system(size: compact ? 13 : 15, weight: .heavy, design: .rounded)).tracking(0.5)
+                    .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.7)
+                Text(sub)
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.62))
+                    .lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity, minHeight: compact ? 76 : 96, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, compact ? 10 : 12)
+            .launcherGlass(radius: 14)
+            .overlay(alignment: .bottomTrailing) {
+                HStack(spacing: 0) {
+                    Rectangle().fill(theme.secondary.opacity(0.9)).frame(width: 26, height: 3)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .heavy)).foregroundStyle(theme.secondary)
+                        .padding(.leading, 4)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 16)
+                .padding(.trailing, 10).padding(.bottom, 10)
             }
-            .padding(compact ? 12 : 14)
-            .frame(maxWidth: .infinity, minHeight: compact ? 60 : 72, alignment: .leading)
-            .launcherGlass(radius: 18)
-            .overlay(alignment: .topTrailing) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.4))
-                    .padding(14)
-            }
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(card == value ? theme.accent.opacity(0.7) : Color.clear, lineWidth: 1))
-        }.buttonStyle(.plain)
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(card == value ? theme.secondary.opacity(0.85) : Color.clear, lineWidth: 1.5))
+        }.buttonStyle(LauncherPressStyle())
     }
 
     // Two cards side by side, stacked when the width would truncate them
@@ -834,7 +899,7 @@ private struct LauncherView: View {
     private var mainPage: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text("Settings").font(.headline).foregroundStyle(.white)
+                Text("SETTINGS").font(.system(size: 20, weight: .heavy, design: .rounded)).italic().tracking(1).foregroundStyle(.white)
                 Spacer()
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
@@ -889,7 +954,7 @@ private struct LauncherView: View {
                     Label("Back", systemImage: "chevron.left")
                 }
                 .accessibilityLabel("Back to game settings")
-                Text("Advanced settings").font(.headline).lineLimit(1)
+                Text("ADVANCED").font(.system(size: 18, weight: .heavy, design: .rounded)).italic().tracking(1).lineLimit(1)
                 Spacer(minLength: 8)
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
@@ -904,27 +969,30 @@ private struct LauncherView: View {
 
     @ViewBuilder func playButton(compact: Bool = false) -> some View {
         Button(action: start) {
-            HStack(spacing: 16) {
-                ZStack {
-                    Circle().fill(Color.white.opacity(0.22)).frame(width: 36, height: 36)
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
-                        .offset(x: 1)
-                }
+            HStack(spacing: 12) {
                 Text(checking ? "CHECKING…" : "PLAY")
-                    .font(.system(size: 22, weight: .heavy, design: .rounded)).tracking(2)
-                    .foregroundStyle(.white)
+                    .font(.system(size: compact ? 26 : 30, weight: .heavy, design: .rounded)).italic().tracking(3)
+                    .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 15, weight: .bold)).foregroundStyle(.white.opacity(0.8))
+                ZStack {
+                    Circle().strokeBorder(theme.secondary, lineWidth: 2).frame(width: 38, height: 38)
+                    Circle().fill(Color.black.opacity(0.35)).frame(width: 34, height: 34)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 15, weight: .heavy)).foregroundStyle(theme.secondary)
+                }
             }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: 320, minHeight: compact ? 48 : 56, maxHeight: compact ? 48 : 56)
-            .background(Capsule().fill(LinearGradient(
-                colors: [theme.accent.opacity(0.85), theme.accent, theme.washTop],
-                startPoint: .leading, endPoint: .trailing)))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
-        }.buttonStyle(.plain).disabled(checking).opacity(checking ? 0.7 : 1)
+            .padding(.horizontal, 20)
+            .frame(maxWidth: 340, minHeight: compact ? 56 : 64, maxHeight: compact ? 56 : 64)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(LinearGradient(
+                colors: [Color(red: 0.05, green: 0.38, blue: 0.95), theme.accent, Color(red: 0.02, green: 0.16, blue: 0.55)],
+                startPoint: .topLeading, endPoint: .bottomTrailing)))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(LinearGradient(colors: [Color(red: 1, green: 0.88, blue: 0.45), theme.secondary],
+                                             startPoint: .top, endPoint: .bottom), lineWidth: 2))
+            .overlay(alignment: .top) {
+                Capsule().fill(Color.white.opacity(0.5)).frame(width: 72, height: 2).padding(.top, 2)
+            }
+        }.buttonStyle(LauncherPressStyle()).disabled(checking).opacity(checking ? 0.7 : 1)
         if checking {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small).tint(.white)
