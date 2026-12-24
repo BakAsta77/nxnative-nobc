@@ -10,6 +10,9 @@
 
 static NSString *const kLayoutKey = @"DmSwordHUDLayout.v1";
 static NSString *const kStick = @"Stick";
+static NSString *const kSizeKey = @"DmSwordHUDSize.v1";       // global scale 0.6-1.6
+static NSString *const kOpacityKey = @"DmSwordHUDOpacity.v1"; // 0.25-1.0
+static NSString *const kFloatingKey = @"DmSwordHUDFloating.v1";
 
 typedef struct { DmSwordHUDButton button; const char *name; CGFloat x, y, d; } DmHUDDef;
 // button -1 = joystick. Letter-only glyphs, no text labels.
@@ -51,6 +54,20 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 @property (nonatomic) UIPinchGestureRecognizer *pinch;
 @property (nonatomic) NSString *pinchName;
 @property (nonatomic) CGFloat pinchFrom;
+@property (nonatomic) CGFloat hudScale;
+@property (nonatomic) CGFloat hudOpacity;
+@property (nonatomic) BOOL floatingStick;
+@property (nonatomic) NSDictionary *editSnapshot;
+@property (nonatomic) UISlider *sizeSlider;
+@property (nonatomic) UISlider *opacitySlider;
+@property (nonatomic) UILabel *sizeValue;
+@property (nonatomic) UILabel *opacityValue;
+@property (nonatomic) UISegmentedControl *stickSeg;
+@property (nonatomic) NSArray<NSNumber *> *stickHome;
+- (void)syncEditControls;
+- (void)cancelEditing;
+- (void)endEditing;
+- (void)resetLayout;
 @end
 
 @implementation DmSwordHUDView
@@ -58,6 +75,10 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         _showDpad = YES;
+        NSUserDefaults *ud0 = NSUserDefaults.standardUserDefaults;
+        _hudScale = [ud0 objectForKey:kSizeKey] ? MIN(MAX([ud0 doubleForKey:kSizeKey], 0.6), 1.6) : 1.0;
+        _hudOpacity = [ud0 objectForKey:kOpacityKey] ? MIN(MAX([ud0 doubleForKey:kOpacityKey], 0.25), 1.0) : 1.0;
+        _floatingStick = [ud0 boolForKey:kFloatingKey];
         _touchButton = [NSMutableDictionary dictionary];
         _pressed = [NSMutableSet set];
         _pos = [NSMutableDictionary dictionary];
@@ -105,9 +126,14 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     if (out.count) [ud setObject:out forKey:kLayoutKey];
     else [ud removeObjectForKey:kLayoutKey];
+    [ud setDouble:self.hudScale forKey:kSizeKey];
+    [ud setDouble:self.hudOpacity forKey:kOpacityKey];
+    [ud setBool:self.floatingStick forKey:kFloatingKey];
 }
 - (void)resetLayout {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:kLayoutKey];
+    self.hudScale = 1.0; self.hudOpacity = 1.0; self.floatingStick = NO;
+    [self syncEditControls];
     [self loadLayout];
     self.dragName = nil;
     [self setNeedsDisplay];
@@ -132,7 +158,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 - (CGRect)rectForName:(NSString *)name in:(CGRect)safe {
     const DmHUDDef *def = [self defForName:name];
     NSArray<NSNumber *> *p = self.pos[name];
-    CGFloat d = def->d * p[2].doubleValue * safe.size.height;
+    CGFloat d = def->d * p[2].doubleValue * self.hudScale * safe.size.height;
     CGPoint c = CGPointMake(safe.origin.x + p[0].doubleValue * safe.size.width,
                             safe.origin.y + p[1].doubleValue * safe.size.height);
     return CGRectMake(c.x - d / 2, c.y - d / 2, d, d);
@@ -178,15 +204,32 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 #pragma mark - Drawing
 
 - (void)drawGlassCircle:(CGRect)r pressed:(BOOL)pressed ctx:(CGContextRef)ctx {
+    CGFloat op = self.hudOpacity;
     CGContextSaveGState(ctx);
-    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 2), 6,
-                                [UIColor.blackColor colorWithAlphaComponent:0.35].CGColor);
-    [[UIColor.whiteColor colorWithAlphaComponent:pressed ? 0.45 : 0.22] setFill];
-    CGContextFillEllipseInRect(ctx, r);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 3), 8,
+                                [UIColor.blackColor colorWithAlphaComponent:0.45 * op].CGColor);
+    CGContextAddEllipseInRect(ctx, r); CGContextClip(ctx);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGFloat locs[] = {0, 0.55, 1};
+    NSArray *cols = @[(id)[UIColor colorWithRed:0.55 green:0.75 blue:1.0 alpha:(pressed ? 0.55 : 0.34) * op].CGColor,
+                      (id)[UIColor colorWithRed:0.10 green:0.22 blue:0.45 alpha:(pressed ? 0.62 : 0.42) * op].CGColor,
+                      (id)[UIColor colorWithRed:0.03 green:0.07 blue:0.18 alpha:(pressed ? 0.70 : 0.52) * op].CGColor];
+    CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, locs);
+    CGContextDrawLinearGradient(ctx, grad, CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)),
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)), 0);
+    CGGradientRelease(grad); CGColorSpaceRelease(cs);
+    // top gloss highlight
+    [[UIColor.whiteColor colorWithAlphaComponent:(pressed ? 0.50 : 0.34) * op] setFill];
+    CGContextFillEllipseInRect(ctx, CGRectMake(r.origin.x + r.size.width * 0.16,
+                                               r.origin.y + r.size.height * 0.07,
+                                               r.size.width * 0.68, r.size.height * 0.34));
     CGContextRestoreGState(ctx);
-    [[UIColor.whiteColor colorWithAlphaComponent:pressed ? 1.0 : 0.85] setStroke];
-    CGContextSetLineWidth(ctx, MAX(1.5, r.size.width * 0.02));
+    [[UIColor colorWithRed:0.65 green:0.85 blue:1.0 alpha:(pressed ? 1.0 : 0.85) * op] setStroke];
+    CGContextSetLineWidth(ctx, MAX(1.5, r.size.width * 0.022));
     CGContextStrokeEllipseInRect(ctx, CGRectInset(r, 1, 1));
+    [[UIColor.whiteColor colorWithAlphaComponent:0.35 * op] setStroke];
+    CGContextSetLineWidth(ctx, 1);
+    CGContextStrokeEllipseInRect(ctx, CGRectInset(r, r.size.width * 0.055, r.size.height * 0.055));
 }
 - (void)drawText:(NSString *)s centredIn:(CGRect)r size:(CGFloat)size color:(UIColor *)color {
     if (!s.length) return;
@@ -217,7 +260,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 
 // Generic ball geometry drawn in code: red top, white bottom, black band.
 - (void)drawPokeBallA:(CGRect)r pressed:(BOOL)pressed ctx:(CGContextRef)ctx {
-    CGFloat a = pressed ? 0.95 : 0.85;
+    CGFloat a = (pressed ? 0.97 : 0.90) * self.hudOpacity;
     CGContextSaveGState(ctx);
     CGContextAddEllipseInRect(ctx, r); CGContextClip(ctx);
     [[UIColor colorWithRed:0.90 green:0.15 blue:0.18 alpha:a] setFill];
@@ -237,6 +280,10 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     CGContextFillEllipseInRect(ctx, c);
     [[UIColor.blackColor colorWithAlphaComponent:0.85] setStroke];
     CGContextStrokeEllipseInRect(ctx, c);
+    [[UIColor.whiteColor colorWithAlphaComponent:0.35 * self.hudOpacity] setFill];
+    CGContextFillEllipseInRect(ctx, CGRectMake(r.origin.x + r.size.width * 0.18,
+                                               r.origin.y + r.size.height * 0.08,
+                                               r.size.width * 0.55, r.size.height * 0.26));
     [self drawText:@"A" centredIn:c size:cd * 0.55 color:UIColor.blackColor];
 }
 
@@ -291,17 +338,41 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 
 #pragma mark - Edit mode
 
+- (void)syncEditControls {
+    if (!self.sizeSlider) return;
+    self.sizeSlider.value = self.hudScale;
+    self.opacitySlider.value = self.hudOpacity;
+    self.sizeValue.text = [NSString stringWithFormat:@"%d%%", (int)lround(self.hudScale * 100)];
+    self.opacityValue.text = [NSString stringWithFormat:@"%d%%", (int)lround(self.hudOpacity * 100)];
+    self.stickSeg.selectedSegmentIndex = self.floatingStick ? 0 : 1;
+}
 - (void)buildEditBar {
+    // Classic editor panel: Size + Opacity sliders, Floating/Fixed stick,
+    // Reset / Cancel / Done (matches DmGamepad.m Edit Touch Controls).
     UIVisualEffectView *bar = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
     bar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    bar.layer.cornerRadius = 18; bar.clipsToBounds = YES;
-    UILabel *title = [UILabel new];
-    title.text = @"Drag or pinch a control";
-    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-    title.textColor = UIColor.whiteColor;
-    title.adjustsFontSizeToFitWidth = YES; title.minimumScaleFactor = 0.7;
+    bar.layer.cornerRadius = 20; bar.clipsToBounds = YES;
     __weak DmSwordHUDView *w = self;
+    UILabel *(^label)(NSString *) = ^UILabel *(NSString *t) {
+        UILabel *l = [UILabel new]; l.text = t; l.textColor = UIColor.whiteColor;
+        l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline]; return l;
+    };
+    UILabel *title = label(@"Drag or pinch a control");
+    _sizeSlider = [UISlider new]; _sizeSlider.minimumValue = 0.6; _sizeSlider.maximumValue = 1.6;
+    _opacitySlider = [UISlider new]; _opacitySlider.minimumValue = 0.25; _opacitySlider.maximumValue = 1.0;
+    _sizeValue = label(@"100%"); _opacityValue = label(@"100%");
+    _sizeValue.textAlignment = NSTextAlignmentRight; _opacityValue.textAlignment = NSTextAlignmentRight;
+    [_sizeSlider addAction:[UIAction actionWithHandler:^(UIAction *a) {
+        w.hudScale = w.sizeSlider.value; [w syncEditControls]; [w setNeedsDisplay]; }]
+        forControlEvents:UIControlEventValueChanged];
+    [_opacitySlider addAction:[UIAction actionWithHandler:^(UIAction *a) {
+        w.hudOpacity = w.opacitySlider.value; [w syncEditControls]; [w setNeedsDisplay]; }]
+        forControlEvents:UIControlEventValueChanged];
+    _stickSeg = [[UISegmentedControl alloc] initWithItems:@[@"Floating stick", @"Fixed stick"]];
+    [_stickSeg addAction:[UIAction actionWithHandler:^(UIAction *a) {
+        w.floatingStick = w.stickSeg.selectedSegmentIndex == 0; }]
+        forControlEvents:UIControlEventValueChanged];
     UIButton *(^button)(NSString *, BOOL, void (^)(void)) = ^UIButton *(NSString *name, BOOL main, void (^act)(void)) {
         UIButtonConfiguration *c = main ? [UIButtonConfiguration filledButtonConfiguration]
                                         : [UIButtonConfiguration grayButtonConfiguration];
@@ -309,25 +380,60 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         return [UIButton buttonWithConfiguration:c
             primaryAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; act(); }]];
     };
-    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[
-        title, button(@"Reset", NO, ^{ [w resetLayout]; }),
+    UIStackView *(^sliderRow)(NSString *, UISlider *, UILabel *) =
+        ^UIStackView *(NSString *name, UISlider *slider, UILabel *value) {
+            UILabel *n = label(name);
+            [n.widthAnchor constraintEqualToConstant:64].active = YES;
+            [value.widthAnchor constraintEqualToConstant:52].active = YES;
+            UIStackView *r = [[UIStackView alloc] initWithArrangedSubviews:@[n, slider, value]];
+            r.spacing = 12; r.alignment = UIStackViewAlignmentCenter; return r;
+        };
+    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[
+        button(@"Reset", NO, ^{ [w resetLayout]; }),
+        button(@"Cancel", NO, ^{ [w cancelEditing]; }),
         button(@"Done", YES, ^{ [w endEditing]; })]];
-    row.spacing = 10; row.alignment = UIStackViewAlignmentCenter;
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    [bar.contentView addSubview:row];
+    buttons.spacing = 10; buttons.distribution = UIStackViewDistributionFillEqually;
+    UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[
+        title, sliderRow(@"Size", _sizeSlider, _sizeValue),
+        sliderRow(@"Opacity", _opacitySlider, _opacityValue), _stickSeg, buttons]];
+    col.axis = UILayoutConstraintAxisVertical; col.spacing = 14;
+    col.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar.contentView addSubview:col];
     [NSLayoutConstraint activateConstraints:@[
-        [row.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:16],
-        [row.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-16],
-        [row.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:12],
-        [row.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-12]]];
+        [col.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:20],
+        [col.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-20],
+        [col.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:16],
+        [col.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-16]]];
     _editBar = bar;
     [self addSubview:bar];
+    [self syncEditControls];
+}
+- (void)cancelEditing {
+    if (!self.editing) return;
+    NSDictionary *snap = self.editSnapshot;
+    if (snap) {
+        self.hudScale = [snap[@"scale"] doubleValue];
+        self.hudOpacity = [snap[@"opacity"] doubleValue];
+        self.floatingStick = [snap[@"floating"] boolValue];
+        NSDictionary *saved = snap[@"layout"];
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        if (saved.count) [ud setObject:saved forKey:kLayoutKey];
+        else [ud removeObjectForKey:kLayoutKey];
+        [self loadLayout];
+    }
+    self.editing = NO; self.dragName = nil; self.dragTouch = nil; self.pinchName = nil;
+    self.editBar.hidden = YES; self.pinch.enabled = NO;
+    [self setNeedsDisplay];
 }
 - (void)beginEditing {
     if (self.editing) return;
     [self releaseAllInputs];
     self.editing = YES;
+    self.editSnapshot = @{@"scale": @(self.hudScale), @"opacity": @(self.hudOpacity),
+                          @"floating": @(self.floatingStick),
+                          @"layout": [NSUserDefaults.standardUserDefaults dictionaryForKey:kLayoutKey] ?: @{}};
     if (!self.editBar) [self buildEditBar];
+    [self syncEditControls];
     self.editBar.hidden = NO;
     self.pinch.enabled = YES;
     [self setNeedsLayout];
@@ -400,7 +506,12 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
             continue;
         }
         CGRect joy = [self rectForName:kStick in:safe];
-        if (!self.stickTouch &&
+        if (!self.stickTouch && self.floatingStick && p.x < self.bounds.size.width * 0.45) {
+            self.stickHome = [self.pos[kStick] copy];
+            self.pos[kStick][0] = @((p.x - safe.origin.x) / safe.size.width);
+            self.pos[kStick][1] = @((p.y - safe.origin.y) / safe.size.height);
+            self.stickTouch = t; [self updateStick:t];
+        } else if (!self.stickTouch &&
             hypot(p.x - CGRectGetMidX(joy), p.y - CGRectGetMidY(joy)) <= joy.size.width / 2 + 36) {
             self.stickTouch = t; [self updateStick:t];
         } else if (!self.cameraTouch && p.x > self.bounds.size.width * 0.45) {
@@ -485,6 +596,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         }
         if (t == self.stickTouch) {
             self.stickTouch = nil; self.knobOffset = CGPointZero;
+            if (self.stickHome) { self.pos[kStick] = [self.stickHome mutableCopy]; self.stickHome = nil; }
             [self.delegate swordHUD:self leftStickX:0 y:0];
             [self setNeedsDisplay];
         }
@@ -523,12 +635,12 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     [super layoutSubviews];
     if (self.editBar && !self.editBar.hidden) {
         CGRect safe = self.safeRect;
-        CGFloat w = MIN(safe.size.width - 16, 460);
+        CGFloat w = MIN(safe.size.width - 32, 560);
         CGFloat h = [self.editBar systemLayoutSizeFittingSize:CGSizeMake(w, 0)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
         self.editBar.frame = CGRectMake(CGRectGetMidX(safe) - w / 2,
-                                        CGRectGetMaxY(safe) - h - 8, w, h);
+                                        CGRectGetMidY(safe) - h / 2, w, h);
         [self bringSubviewToFront:self.editBar];
     }
     [self setNeedsDisplay];

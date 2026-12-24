@@ -417,17 +417,23 @@ private struct LauncherView: View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
-            if let icon = appIcon() {
-                HStack {
-                    Spacer()
-                    Image(uiImage: icon)
-                        .resizable().scaledToFill()
-                        .frame(width: 520, height: 520)
-                        .opacity(0.55)
-                        .mask(LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing))
+            // Abstract hero art (no cropped app-icon logo): a large glass
+            // ring + diagonal accent wash on the right, like the mockup.
+            GeometryReader { g in
+                ZStack {
+                    Circle().stroke(theme.accent.opacity(0.35), lineWidth: 26)
+                        .frame(width: g.size.height * 1.15, height: g.size.height * 1.15)
+                        .position(x: g.size.width * 0.86, y: g.size.height * 0.42)
+                    Circle().stroke(theme.secondary.opacity(0.28), lineWidth: 2)
+                        .frame(width: g.size.height * 0.92, height: g.size.height * 0.92)
+                        .position(x: g.size.width * 0.86, y: g.size.height * 0.42)
+                    Rectangle().fill(theme.accent.opacity(0.14))
+                        .frame(width: g.size.width * 0.55, height: g.size.height * 1.6)
+                        .rotationEffect(.degrees(18))
+                        .position(x: g.size.width * 0.92, y: g.size.height * 0.5)
                 }
             }
-            LinearGradient(colors: [.black.opacity(0.55), .clear, .black.opacity(0.65)],
+            LinearGradient(colors: [.black.opacity(0.62), .clear, .black.opacity(0.55)],
                            startPoint: .leading, endPoint: .trailing)
         }.ignoresSafeArea()
     }
@@ -461,13 +467,13 @@ private struct LauncherView: View {
     }
 
     private var heroTitle: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(theme.tagline)
                 .font(.system(size: 12, weight: .semibold)).tracking(2)
                 .foregroundStyle(theme.secondary)
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.system(size: 44, weight: .heavy, design: .rounded))
-                .foregroundStyle(.white).lineLimit(2)
+                .font(.system(size: 36, weight: .heavy, design: .rounded))
+                .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.7)
             Text("Version \((info("CFBundleShortVersionString") as? String) ?? "1.0")" + (theme.subtitle.isEmpty ? "" : "  •  " + theme.subtitle))
                 .font(.callout).foregroundStyle(.white.opacity(0.75))
             HStack(spacing: 6) {
@@ -483,20 +489,19 @@ private struct LauncherView: View {
     }
 
     private var roomPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Circle().fill(theme.secondary).frame(width: 8, height: 8)
-                Text("Online Room").font(.headline).foregroundStyle(.white)
+                Circle().fill(roomEnabled ? Color.green : theme.secondary).frame(width: 8, height: 8)
+                Text(roomEnabled ? "ONLINE" : "OFFLINE")
+                    .font(.system(size: 11, weight: .bold)).tracking(1.5)
+                    .foregroundStyle(roomEnabled ? Color.green : Color.white.opacity(0.55))
                 Spacer()
-                Text(roomEnabled ? "● ONLINE" : "○ OFF")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(roomEnabled ? Color.green : Color.white.opacity(0.5))
             }
             RoomCodeRow(enabled: $roomEnabled, mode: $roomMode, code: $roomCode,
                         fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
                 .foregroundStyle(.white)
         }
-        .padding(16)
+        .padding(14)
         .background(Color.black.opacity(0.55))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(theme.accent.opacity(0.55), lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -510,14 +515,14 @@ private struct LauncherView: View {
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 Image(systemName: icon)
-                    .font(.system(size: 24)).foregroundStyle(theme.accent)
+                    .font(.system(size: 20)).foregroundStyle(theme.accent)
                 Text(title)
                     .font(.system(size: 14, weight: .bold)).foregroundStyle(.white).lineLimit(1)
                 Text(sub)
                     .font(.system(size: 11)).foregroundStyle(.white.opacity(0.65)).lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
+            .padding(10)
             .background(Color.black.opacity(0.55))
             .overlay(RoundedRectangle(cornerRadius: 12)
                 .stroke(card == value ? theme.secondary : theme.accent.opacity(0.4),
@@ -536,16 +541,16 @@ private struct LauncherView: View {
     }
 
     private var playLandscape: some View {
-        VStack(spacing: 14) {
-            HStack(alignment: .top, spacing: 20) {
+        VStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 20) {
                 heroTitle.frame(maxWidth: 380, alignment: .leading)
                 Spacer(minLength: 8)
                 roomPanel.frame(width: 360)
             }
-            Spacer(minLength: 4)
+            .frame(maxHeight: .infinity)
             bottomCards
         }
-        .padding(.horizontal, 22).padding(.vertical, 14)
+        .padding(.horizontal, 22).padding(.vertical, 10)
     }
 
     private var playPortrait: some View {
@@ -572,43 +577,56 @@ private struct LauncherView: View {
     }
 
     private var mainPage: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                Box {
-                    ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
-                    AccountUserRow(checking: checking)
-                    IOSCloudSavesRow(
-                        checking: checking,
-                        folder: cloudFolder,
-                        note: cloudNote,
-                        choose: { pickingCloudFolder = true },
-                        clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
-                    )
-                    if SwordHUDRow.isSword {
-                        SwordHUDRow(choice: $hudChoice, fixedByEnv: m.fixed.contains("DM_HUD"))
-                    }
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text("Settings").font(.headline).foregroundStyle(.white)
+                Spacer()
+                Button(action: openAdvanced) {
+                    Label("Advanced", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 14, weight: .semibold))
                 }
-                if PrewarmManifestUpdate.available || PrewarmUpload.available {
-                    Box {
-                        if PrewarmManifestUpdate.available { PrewarmManifestRow() }
-                        if PrewarmUpload.available { PrewarmUploadRow() }
-                    }
-                }
-                Box(inset: false) {
-                    AdvancedNavRow(changed: advancedChangedCount, open: openAdvanced)
-                }
-                Box {
-                    HStack(spacing: 12) {
-                        RowLabel(icon: "memorychip") { Text("Memory available") }
-                        Spacer(minLength: 8)
-                        Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory))
-                            .monospacedDigit().foregroundStyle(.secondary)
-                    }
-                }
+                .buttonStyle(.borderedProminent).tint(theme.accent)
             }
-            .padding(.horizontal, 16).padding(.vertical, 16)
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .background(Color.black.opacity(0.45))
+            ScrollView {
+                VStack(spacing: 12) {
+                    Box(inset: false) {
+                        AdvancedNavRow(changed: advancedChangedCount, open: openAdvanced)
+                    }
+                    Box {
+                        ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
+                        AccountUserRow(checking: checking)
+                        IOSCloudSavesRow(
+                            checking: checking,
+                            folder: cloudFolder,
+                            note: cloudNote,
+                            choose: { pickingCloudFolder = true },
+                            clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
+                        )
+                        if SwordHUDRow.isSword {
+                            SwordHUDRow(choice: $hudChoice, fixedByEnv: m.fixed.contains("DM_HUD"))
+                        }
+                    }
+                    if PrewarmManifestUpdate.available || PrewarmUpload.available {
+                        Box {
+                            if PrewarmManifestUpdate.available { PrewarmManifestRow() }
+                            if PrewarmUpload.available { PrewarmUploadRow() }
+                        }
+                    }
+                    Box {
+                        HStack(spacing: 12) {
+                            RowLabel(icon: "memorychip") { Text("Memory available") }
+                            Spacer(minLength: 8)
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory))
+                                .monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            }
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .background(Color.black.opacity(0.35))
     }
 
     private var advancedPage: some View {
@@ -627,7 +645,6 @@ private struct LauncherView: View {
             ScrollView {
                 AdvancedSettingsContent(m: m)
             }
-            .scrollBounceBehavior(.basedOnSize)
         }
     }
 
@@ -640,7 +657,7 @@ private struct LauncherView: View {
                     .font(.system(size: 24, weight: .bold))
             }
             .foregroundStyle(.white)
-            .frame(width: 260, height: 56)
+            .frame(width: 250, height: 50)
             .background(LinearGradient(colors: [theme.accent, theme.washTop],
                                        startPoint: .leading, endPoint: .trailing))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(theme.secondary, lineWidth: 2))
