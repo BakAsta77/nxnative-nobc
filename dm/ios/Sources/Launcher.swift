@@ -48,6 +48,23 @@ private struct LauncherTheme {
     }
 }
 
+/// Premium glass surface: frosted material under a dark tint, hairline edge.
+/// One treatment for the room panel, bottom cards and the top pill so the
+/// launcher reads as a single designed surface over the hero art.
+private extension View {
+    func launcherGlass(radius: CGFloat = 20) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background {
+            ZStack {
+                shape.fill(.ultraThinMaterial)
+                shape.fill(Color.black.opacity(0.38))
+            }
+            .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
+        }
+        .overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+    }
+}
+
 /// Cloud saves: an iCloud Drive folder shared with the Mac app (chosen in its settings window's
 /// Cloud saves row too). The host brings the save in from there when the game starts and
 /// sends it there after each save (dm/host/save_sync.h); the folder is a bookmark (CloudSaves.m).
@@ -220,58 +237,121 @@ private struct RoomCodeRow: View {
     @State private var hostCode: String? = RoomCodeRow.freshHostRoom()?.code
     @State private var creating = false
     @State private var createFailed = false
+    private let theme = LauncherTheme.current
+
+    private var subtitle: String {
+        if fixedByEnv { return "Set by env.txt (DM_ROOM)" }
+        if mode == "host" {
+            if hostCode != nil { return "Share the code, then Play within 60s" }
+            return createFailed ? "Could not create room — try again" : "Generate a code and share it"
+        }
+        return "Enter the host's 6-letter code"
+    }
+
+    private func segment(_ title: String, _ value: String) -> some View {
+        Button { mode = value } label: {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(mode == value ? Color.white : Color.white.opacity(0.55))
+                .frame(width: 64, height: 32)
+                .background(Capsule().fill(mode == value ? theme.accent : Color.clear))
+        }
+        .buttonStyle(.plain)
+        .disabled(fixedByEnv || !enabled)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                RowLabel(icon: "wifi", changed: enabled, changedHelp: "Online room on") {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text("Online Room").lineLimit(1).fixedSize()
+                        Circle().fill(enabled ? Color.green : Color.white.opacity(0.35))
+                            .frame(width: 8, height: 8)
+                        Text("Online Room")
+                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                            .lineLimit(1).fixedSize()
                         InfoButton(title: "Online Room",
                                    text: "Play over the internet: Host taps Generate Code and shares it; Join enters that 6-letter code here. Host presses Play within 60 seconds of generating. Then Y-Comm Link Trade with the same trade code.")
                     }
-                    Text(fixedByEnv ? "Set by env.txt (DM_ROOM)" : (mode == "host" ? (hostCode != nil ? "Share the code, then Play within 60s" : (createFailed ? "Could not create room, try again" : "Tap Generate Code, share it, then Play")) : "Enter the host's 6-letter code"))
-                        .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Toggle("", isOn: $enabled).labelsHidden().disabled(fixedByEnv)
+                Toggle("", isOn: $enabled).labelsHidden().disabled(fixedByEnv).tint(theme.accent)
             }
-            HStack(spacing: 10) {
-                Picker("Room mode", selection: $mode) {
-                    Text("Host").tag("host")
-                    Text("Join").tag("join")
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    segment("Host", "host")
+                    segment("Join", "join")
                 }
-                .pickerStyle(.segmented).frame(width: 150).disabled(fixedByEnv || !enabled)
+                .padding(4)
+                .background(Capsule().fill(Color.black.opacity(0.4)))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+                .opacity(enabled ? 1 : 0.45)
                 Spacer(minLength: 8)
                 if mode == "host" {
-                    if let hostCode {
-                        Text(hostCode)
-                            .font(.system(.title2, design: .monospaced).weight(.bold))
-                            .kerning(2).foregroundStyle(.tint).lineLimit(1).fixedSize()
-                            .textSelection(.enabled)
-                        Button("Copy") { UIPasteboard.general.string = hostCode }
-                            .buttonStyle(.bordered).controlSize(.small).lineLimit(1).fixedSize()
-                            .disabled(fixedByEnv || !enabled)
-                    }
-                    Button(creating ? "Creating…" : (hostCode == nil ? "Generate Code" : "New Code")) {
+                    Button {
                         creating = true; createFailed = false
                         RoomCodeRow.createHostRoom { code in
                             creating = false; hostCode = code; createFailed = code == nil
                             if code != nil { enabled = true }
                         }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if creating { ProgressView().controlSize(.small).tint(.white) }
+                            Text(creating ? "Creating…" : (hostCode == nil ? "Generate Code" : "New Code"))
+                                .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16).frame(height: 36)
+                        .background(Capsule().fill(theme.accent))
                     }
-                    .buttonStyle(.bordered).controlSize(.small).lineLimit(1).fixedSize()
+                    .buttonStyle(.plain)
                     .disabled(fixedByEnv || creating)
+                    .opacity(fixedByEnv || creating ? 0.5 : 1)
                 } else {
                     TextField("CODE", text: $code)
-                        .font(.system(.title3, design: .monospaced).weight(.semibold))
+                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                        .kerning(2)
+                        .foregroundStyle(.white)
                         .textInputAutocapitalization(.characters).autocorrectionDisabled()
-                        .multilineTextAlignment(.center).frame(width: 132)
-                        .textFieldStyle(.roundedBorder).disabled(fixedByEnv || !enabled)
+                        .multilineTextAlignment(.center).frame(width: 128, height: 36)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.4)))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                        .disabled(fixedByEnv || !enabled)
+                        .opacity(enabled ? 1 : 0.45)
                         .onChange(of: code) { _, v in
                             let clean = String(v.uppercased().filter { $0.isLetter || $0.isNumber }.prefix(6))
                             if clean != v { code = clean }
                         }
                 }
+            }
+            if mode == "host", let hostCode {
+                HStack(spacing: 12) {
+                    Text(hostCode)
+                        .font(.system(size: 22, weight: .bold, design: .monospaced))
+                        .kerning(3).foregroundStyle(.white).lineLimit(1)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    Text("Play within 60s")
+                        .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1)
+                    Button { UIPasteboard.general.string = hostCode } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(Circle().fill(Color.white.opacity(0.1)))
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Copy room code")
+                    .disabled(fixedByEnv || !enabled)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.black.opacity(0.4)))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(theme.accent.opacity(0.35), lineWidth: 1))
             }
         }
     }
@@ -298,8 +378,6 @@ private struct LauncherView: View {
     @State private var card = "multiplayer"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let theme = LauncherTheme.current
-
-    private static let publisher: String? = LauncherPublisher.read()
 
     private var advancedChangedCount: Int {
         m.settings.filter { !$0.basic && !m.fixed.contains($0.env) && !$0.isDefault(m.values[$0.env] ?? $0.def) }.count
@@ -396,115 +474,115 @@ private struct LauncherView: View {
         }
     }
 
-    private func header(icon size: CGFloat) -> some View {
-        VStack(spacing: size > 72 ? 14 : 8) {
-            GameIcon(art: appIcon().map { Image(uiImage: $0) }, side: size)
-                .overlay(RoundedRectangle(cornerRadius: size * 0.075, style: .continuous)
-                    .stroke(theme.accent.opacity(0.6), lineWidth: 2))
-            Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.system(.title, design: .rounded).weight(.bold)).multilineTextAlignment(.center).lineLimit(3)
-            Text(([Self.publisher] + ["Ver. \((info("CFBundleShortVersionString") as? String) ?? "1.0")"]).compactMap { $0 }.joined(separator: " · "))
-                .font(.callout).foregroundStyle(.secondary).lineLimit(1)
-            playButton
-            Button { showingMods = true } label: { Label("Game Mods", systemImage: "square.stack.3d.up") }
-                .buttonStyle(.bordered).tint(theme.secondary)
-        }
-    }
-
-
     // MARK: - Cinematic launcher (per-title theme, hero, cards)
+    //
+    // Design: 8pt grid, one dominant action (PLAY), restraint everywhere
+    // else. The per-title app icon is the hero art, full-bleed on the right
+    // and faded into the wash with scrims (never a cropped logo tile);
+    // panels and cards share one glass treatment with hairline edges.
     private var heroBackground: some View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
-            // Abstract hero art (no cropped app-icon logo): a large glass
-            // ring + diagonal accent wash on the right, like the mockup.
             GeometryReader { g in
                 ZStack {
-                    Circle().stroke(theme.accent.opacity(0.35), lineWidth: 26)
-                        .frame(width: g.size.height * 1.15, height: g.size.height * 1.15)
-                        .position(x: g.size.width * 0.86, y: g.size.height * 0.42)
-                    Circle().stroke(theme.secondary.opacity(0.28), lineWidth: 2)
-                        .frame(width: g.size.height * 0.92, height: g.size.height * 0.92)
-                        .position(x: g.size.width * 0.86, y: g.size.height * 0.42)
-                    Rectangle().fill(theme.accent.opacity(0.14))
-                        .frame(width: g.size.width * 0.55, height: g.size.height * 1.6)
-                        .rotationEffect(.degrees(18))
-                        .position(x: g.size.width * 0.92, y: g.size.height * 0.5)
+                    if let icon = appIcon() {
+                        HStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            Image(uiImage: icon)
+                                .resizable().interpolation(.high).scaledToFill()
+                                .frame(width: g.size.width * 0.62, height: g.size.height)
+                                .clipped()
+                                .saturation(1.1)
+                        }
+                        // Fade the art into the wash on its leading edge.
+                        LinearGradient(colors: [theme.washBottom, theme.washBottom.opacity(0.85),
+                                                theme.washBottom.opacity(0.25), .clear],
+                                       startPoint: .leading, endPoint: .trailing)
+                    }
+                    // Accent glow behind the hero, top-trailing.
+                    Circle()
+                        .fill(RadialGradient(colors: [theme.accent.opacity(0.32), .clear],
+                                             center: .center, startRadius: 0,
+                                             endRadius: g.size.height * 0.75))
+                        .frame(width: g.size.height * 1.5, height: g.size.height * 1.5)
+                        .position(x: g.size.width * 0.88, y: g.size.height * 0.18)
                 }
             }
-            LinearGradient(colors: [.black.opacity(0.62), .clear, .black.opacity(0.55)],
+            // Scrims: text side and bottom stay legible over any art.
+            LinearGradient(colors: [.black.opacity(0.45), .clear, .clear],
                            startPoint: .leading, endPoint: .trailing)
+            LinearGradient(colors: [.clear, .clear, .black.opacity(0.55)],
+                           startPoint: .top, endPoint: .bottom)
         }.ignoresSafeArea()
     }
 
     private var topBar: some View {
-        HStack(spacing: 28) {
-            tabButton("PLAY", value: "play")
-            tabButton("SETTINGS", value: "settings")
-            Spacer()
-            GameIcon(art: appIcon().map { Image(uiImage: $0) }, side: 34)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.secondary.opacity(0.7), lineWidth: 1))
+        HStack(spacing: 16) {
+            HStack(spacing: 4) {
+                tabButton("PLAY", icon: "play.fill", value: "play")
+                tabButton("SETTINGS", icon: "gearshape.fill", value: "settings")
+            }
+            .padding(4)
+            .launcherGlass(radius: 24)
+            Spacer(minLength: 8)
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white.opacity(0.9))
+                .lineLimit(1)
+            GameIcon(art: appIcon().map { Image(uiImage: $0) }, side: 32)
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.2), lineWidth: 1))
         }
-        .padding(.horizontal, 22).padding(.vertical, 10)
-        .background(Color.black.opacity(0.35))
-        .overlay(alignment: .bottom) { Rectangle().fill(theme.secondary.opacity(0.35)).frame(height: 1) }
+        .padding(.horizontal, 24).padding(.vertical, 12)
     }
 
-    private func tabButton(_ title: String, value: String) -> some View {
+    private func tabButton(_ title: String, icon: String, value: String) -> some View {
         Button { tab = value } label: {
-            VStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 17, weight: .bold, design: .rounded))
-                    .foregroundStyle(tab == value ? Color.white : Color.white.opacity(0.55))
-                Rectangle()
-                    .fill(tab == value ? theme.secondary : Color.clear)
-                    .frame(width: 44, height: 2)
+            HStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 11, weight: .bold))
+                Text(title).font(.system(size: 13, weight: .bold)).tracking(1)
             }
+            .foregroundStyle(tab == value ? Color.white : Color.white.opacity(0.6))
+            .padding(.horizontal, 16).frame(height: 32)
+            .background(Capsule().fill(tab == value ? theme.accent : Color.clear))
         }.buttonStyle(.plain)
     }
 
     private var heroTitle: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(theme.tagline)
-                .font(.system(size: 12, weight: .semibold)).tracking(2)
-                .foregroundStyle(theme.secondary)
-            Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.system(size: 36, weight: .heavy, design: .rounded))
-                .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.7)
-            Text("Version \((info("CFBundleShortVersionString") as? String) ?? "1.0")" + (theme.subtitle.isEmpty ? "" : "  •  " + theme.subtitle))
-                .font(.callout).foregroundStyle(.white.opacity(0.75))
-            HStack(spacing: 6) {
-                Circle().fill(Color.green).frame(width: 8, height: 8)
-                Text(roomEnabled ? "ONLINE ROOM ON" : "READY")
-                    .font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.85))
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Rectangle().fill(theme.secondary).frame(width: 24, height: 2)
+                Text(theme.tagline)
+                    .font(.system(size: 11, weight: .bold)).tracking(2.5)
+                    .foregroundStyle(theme.secondary).lineLimit(1)
             }
-            playButton
+            Text((info("CFBundleDisplayName") as? String) ?? "Game")
+                .font(.system(size: 40, weight: .heavy, design: .rounded))
+                .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.65)
+                .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
+            HStack(spacing: 8) {
+                Circle().fill(roomEnabled ? Color.green : Color.white.opacity(0.4))
+                    .frame(width: 8, height: 8)
+                Text(roomEnabled ? "ONLINE ROOM ON" : "READY")
+                    .font(.system(size: 11, weight: .bold)).tracking(1)
+                    .foregroundStyle(.white.opacity(0.85))
+                Text("•").foregroundStyle(.white.opacity(0.35))
+                Text("Version \((info("CFBundleShortVersionString") as? String) ?? "1.0")" + (theme.subtitle.isEmpty ? "" : "  •  " + theme.subtitle))
+                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+            }
+            playButton.padding(.top, 8)
             if checking {
-                Button("Play Without It") { check += 1; go("offline") }.font(.callout)
+                Button("Play Without It") { check += 1; go("offline") }
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.7))
             }
         }
     }
 
     private var roomPanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Circle().fill(roomEnabled ? Color.green : theme.secondary).frame(width: 8, height: 8)
-                Text(roomEnabled ? "ONLINE" : "OFFLINE")
-                    .font(.system(size: 11, weight: .bold)).tracking(1.5)
-                    .foregroundStyle(roomEnabled ? Color.green : Color.white.opacity(0.55))
-                Spacer()
-            }
-            RoomCodeRow(enabled: $roomEnabled, mode: $roomMode, code: $roomCode,
-                        fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
-                .foregroundStyle(.white)
-        }
-        .padding(14)
-        .background(Color.black.opacity(0.55))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(theme.accent.opacity(0.55), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
+        RoomCodeRow(enabled: $roomEnabled, mode: $roomMode, code: $roomCode,
+                    fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
+            .padding(16)
+            .launcherGlass(radius: 20)
     }
 
     private func bottomCard(_ title: String, _ sub: String, _ icon: String, _ value: String) -> some View {
@@ -513,44 +591,52 @@ private struct LauncherView: View {
             if value == "mods" { showingMods = true }
             else if value == "controls" || value == "graphics" { tab = "settings" }
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 20)).foregroundStyle(theme.accent)
-                Text(title)
-                    .font(.system(size: 14, weight: .bold)).foregroundStyle(.white).lineLimit(1)
-                Text(sub)
-                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.65)).lineLimit(1)
+                    .font(.system(size: 17, weight: .semibold)).foregroundStyle(theme.accent)
+                    .frame(width: 40, height: 40)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(theme.accent.opacity(0.16)))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(theme.accent.opacity(0.3), lineWidth: 1))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+                    Text(sub)
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.35))
             }
-            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
-            .padding(10)
-            .background(Color.black.opacity(0.55))
-            .overlay(RoundedRectangle(cornerRadius: 12)
-                .stroke(card == value ? theme.secondary : theme.accent.opacity(0.4),
-                        lineWidth: card == value ? 2 : 1))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
+            .launcherGlass(radius: 16)
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(card == value ? theme.accent.opacity(0.7) : Color.clear, lineWidth: 1))
         }.buttonStyle(.plain)
     }
 
     private var bottomCards: some View {
         HStack(spacing: 12) {
-            bottomCard("MULTIPLAYER", "Battle • Trade • Co-op", "person.2.wave.2", "multiplayer")
-            bottomCard("CONTROLS", "Touch • Layout • Haptics", "gamecontroller", "controls")
-            bottomCard("GRAPHICS", "Quality • FPS • Display", "mountain.2", "graphics")
-            bottomCard("GAME MODS", "Skins • Maps • More", "puzzlepiece.extension", "mods")
+            bottomCard("Multiplayer", "Battle • Trade", "person.2.fill", "multiplayer")
+            bottomCard("Controls", "Touch layout", "gamecontroller.fill", "controls")
+            bottomCard("Graphics", "Quality • FPS", "display", "graphics")
+            bottomCard("Game Mods", "Skins • More", "puzzlepiece.extension.fill", "mods")
         }
     }
 
     private var playLandscape: some View {
-        VStack(spacing: 10) {
-            HStack(alignment: .center, spacing: 20) {
-                heroTitle.frame(maxWidth: 380, alignment: .leading)
+        VStack(spacing: 16) {
+            HStack(alignment: .bottom, spacing: 24) {
+                heroTitle.frame(maxWidth: 360, alignment: .leading)
                 Spacer(minLength: 8)
-                roomPanel.frame(width: 360)
+                roomPanel.frame(width: 368)
             }
-            .frame(maxHeight: .infinity)
+            .frame(maxHeight: .infinity, alignment: .bottom)
             bottomCards
         }
-        .padding(.horizontal, 22).padding(.vertical, 10)
+        .padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 16)
     }
 
     private var playPortrait: some View {
@@ -558,8 +644,15 @@ private struct LauncherView: View {
             VStack(alignment: .leading, spacing: 16) {
                 heroTitle
                 roomPanel
-                bottomCards
-            }.padding(18)
+                HStack(spacing: 12) {
+                    bottomCard("Multiplayer", "Battle • Trade", "person.2.fill", "multiplayer")
+                    bottomCard("Controls", "Touch layout", "gamecontroller.fill", "controls")
+                }
+                HStack(spacing: 12) {
+                    bottomCard("Graphics", "Quality • FPS", "display", "graphics")
+                    bottomCard("Game Mods", "Skins • More", "puzzlepiece.extension.fill", "mods")
+                }
+            }.padding(24)
         }
     }
 
@@ -587,8 +680,8 @@ private struct LauncherView: View {
                 }
                 .buttonStyle(.borderedProminent).tint(theme.accent)
             }
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            .background(Color.black.opacity(0.45))
+            .padding(.horizontal, 24).padding(.vertical, 12)
+            .background(Color.black.opacity(0.25))
             ScrollView {
                 VStack(spacing: 12) {
                     Box(inset: false) {
@@ -623,7 +716,7 @@ private struct LauncherView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 16).padding(.vertical, 12)
+                .padding(.horizontal, 24).padding(.vertical, 16)
             }
         }
         .background(Color.black.opacity(0.35))
@@ -650,21 +743,34 @@ private struct LauncherView: View {
 
     @ViewBuilder var playButton: some View {
         Button(action: start) {
-            HStack(spacing: 12) {
+            HStack(spacing: 16) {
+                ZStack {
+                    Circle().fill(Color.white.opacity(0.22)).frame(width: 36, height: 36)
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
+                        .offset(x: 1)
+                }
                 Text(checking ? "CHECKING…" : "PLAY")
-                    .font(.system(size: 24, weight: .heavy, design: .rounded))
-                Image(systemName: "chevron.right.circle")
-                    .font(.system(size: 24, weight: .bold))
+                    .font(.system(size: 22, weight: .heavy, design: .rounded)).tracking(2)
+                    .foregroundStyle(.white)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 15, weight: .bold)).foregroundStyle(.white.opacity(0.8))
             }
-            .foregroundStyle(.white)
-            .frame(width: 250, height: 50)
-            .background(LinearGradient(colors: [theme.accent, theme.washTop],
-                                       startPoint: .leading, endPoint: .trailing))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(theme.secondary, lineWidth: 2))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-        }.buttonStyle(.plain).disabled(checking)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: 320, height: 56)
+            .background(Capsule().fill(LinearGradient(
+                colors: [theme.accent.opacity(0.85), theme.accent, theme.washTop],
+                startPoint: .leading, endPoint: .trailing)))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
+            .shadow(color: theme.accent.opacity(0.55), radius: 20, y: 8)
+        }.buttonStyle(.plain).disabled(checking).opacity(checking ? 0.7 : 1)
         if checking {
-            HStack(spacing: 6) { ProgressView(); Text("Checking the cloud save…").font(.callout).foregroundStyle(.white.opacity(0.8)) }
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small).tint(.white)
+                Text("Checking the cloud save…")
+                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+            }
         }
     }
 
