@@ -87,7 +87,20 @@ struct Box<Rows: View>: View {
                 }
             }
         }
+        #if os(macOS)
         .background(Surface.box, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        #else
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+            ZStack {
+                shape.fill(.ultraThinMaterial)
+                shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.62))
+            }
+            .shadow(color: .black.opacity(0.3), radius: 20, y: 10)
+        }
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+        #endif
     }
 }
 

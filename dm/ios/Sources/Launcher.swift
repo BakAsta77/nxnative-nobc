@@ -57,7 +57,7 @@ private extension View {
         return background {
             ZStack {
                 shape.fill(.ultraThinMaterial)
-                shape.fill(Color.black.opacity(0.38))
+                shape.fill(Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.62))
             }
             .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
         }
@@ -400,7 +400,7 @@ private struct LauncherView: View {
                     if tab == "settings" {
                         settingsPane
                     } else if geometry.size.width >= geometry.size.height {
-                        playLandscape
+                        playLandscape(geometry.size.width)
                     } else {
                         playPortrait
                     }
@@ -408,11 +408,9 @@ private struct LauncherView: View {
             }
         }
         .background {
-            ZStack {
-                Surface.ground
-                LinearGradient(colors: [theme.washTop.opacity(0.55), theme.washBottom.opacity(0.35)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-            }.ignoresSafeArea()
+            LinearGradient(colors: [theme.washTop, theme.washBottom],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                .ignoresSafeArea()
         }
         .tint(theme.accent)
         .preferredColorScheme(.dark)
@@ -477,43 +475,39 @@ private struct LauncherView: View {
     // MARK: - Cinematic launcher (per-title theme, hero, cards)
     //
     // Design: 8pt grid, one dominant action (PLAY), restraint everywhere
-    // else. The per-title app icon is the hero art, full-bleed on the right
-    // and faded into the wash with scrims (never a cropped logo tile);
+    // else. The per-title app icon is the hero art, full-bleed across the
+    // whole screen under smooth scrims (no side panel, no hard edge);
     // panels and cards share one glass treatment with hairline edges.
     private var heroBackground: some View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
-            GeometryReader { g in
-                ZStack {
-                    if let icon = appIcon() {
-                        HStack(spacing: 0) {
-                            Spacer(minLength: 0)
-                            Image(uiImage: icon)
-                                .resizable().interpolation(.high).scaledToFill()
-                                .frame(width: g.size.width * 0.62, height: g.size.height)
-                                .clipped()
-                                .saturation(1.1)
-                        }
-                        // Fade the art into the wash on its leading edge.
-                        LinearGradient(colors: [theme.washBottom, theme.washBottom.opacity(0.85),
-                                                theme.washBottom.opacity(0.25), .clear],
-                                       startPoint: .leading, endPoint: .trailing)
-                    }
-                    // Accent glow behind the hero, top-trailing.
-                    Circle()
-                        .fill(RadialGradient(colors: [theme.accent.opacity(0.32), .clear],
-                                             center: .center, startRadius: 0,
-                                             endRadius: g.size.height * 0.75))
-                        .frame(width: g.size.height * 1.5, height: g.size.height * 1.5)
-                        .position(x: g.size.width * 0.88, y: g.size.height * 0.18)
-                }
+            if let icon = appIcon() {
+                // Full-bleed art under smooth scrims: no side panel, so no
+                // hard vertical edge where the art used to start.
+                Image(uiImage: icon)
+                    .resizable().interpolation(.high).scaledToFill()
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                    .clipped()
+                    .saturation(1.08)
+                LinearGradient(stops: [
+                    .init(color: theme.washBottom.opacity(0.94), location: 0),
+                    .init(color: theme.washBottom.opacity(0.72), location: 0.38),
+                    .init(color: theme.washBottom.opacity(0.28), location: 0.68),
+                    .init(color: .clear, location: 1),
+                ], startPoint: .leading, endPoint: .trailing)
             }
-            // Scrims: text side and bottom stay legible over any art.
-            LinearGradient(colors: [.black.opacity(0.45), .clear, .clear],
-                           startPoint: .leading, endPoint: .trailing)
-            LinearGradient(colors: [.clear, .clear, .black.opacity(0.55)],
-                           startPoint: .top, endPoint: .bottom)
+            Circle()
+                .fill(RadialGradient(colors: [theme.accent.opacity(0.28), .clear],
+                                     center: .center, startRadius: 0, endRadius: 320))
+                .frame(width: 640, height: 640)
+                .offset(x: 320, y: -220)
+            LinearGradient(stops: [
+                .init(color: .black.opacity(0.35), location: 0),
+                .init(color: .clear, location: 0.3),
+                .init(color: .clear, location: 0.62),
+                .init(color: .black.opacity(0.62), location: 1),
+            ], startPoint: .top, endPoint: .bottom)
         }.ignoresSafeArea()
     }
 
@@ -526,12 +520,6 @@ private struct LauncherView: View {
             .padding(4)
             .launcherGlass(radius: 24)
             Spacer(minLength: 8)
-            Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white.opacity(0.9))
-                .lineLimit(1)
-            GameIcon(art: appIcon().map { Image(uiImage: $0) }, side: 32)
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.2), lineWidth: 1))
         }
         .padding(.horizontal, 24).padding(.vertical, 12)
     }
@@ -557,7 +545,7 @@ private struct LauncherView: View {
                     .foregroundStyle(theme.secondary).lineLimit(1)
             }
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.system(size: 40, weight: .heavy, design: .rounded))
+                .font(.system(size: 36, weight: .heavy, design: .rounded))
                 .foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.65)
                 .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
             HStack(spacing: 8) {
@@ -591,52 +579,57 @@ private struct LauncherView: View {
             if value == "mods" { showingMods = true }
             else if value == "controls" || value == "graphics" { tab = "settings" }
         } label: {
-            HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
                 Image(systemName: icon)
-                    .font(.system(size: 17, weight: .semibold)).foregroundStyle(theme.accent)
-                    .frame(width: 40, height: 40)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(theme.accent)
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(theme.accent.opacity(0.16)))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(theme.accent.opacity(0.3), lineWidth: 1))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 13, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+                        .font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
+                        .lineLimit(1).minimumScaleFactor(0.8)
                     Text(sub)
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1).minimumScaleFactor(0.8)
                 }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.35))
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-            .launcherGlass(radius: 16)
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 92, alignment: .topLeading)
+            .launcherGlass(radius: 18)
+            .overlay(alignment: .topTrailing) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.4))
+                    .padding(14)
+            }
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(card == value ? theme.accent.opacity(0.7) : Color.clear, lineWidth: 1))
         }.buttonStyle(.plain)
     }
 
     private var bottomCards: some View {
         HStack(spacing: 12) {
-            bottomCard("Multiplayer", "Battle • Trade", "person.2.fill", "multiplayer")
+            bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer")
             bottomCard("Controls", "Touch layout", "gamecontroller.fill", "controls")
-            bottomCard("Graphics", "Quality • FPS", "display", "graphics")
-            bottomCard("Game Mods", "Skins • More", "puzzlepiece.extension.fill", "mods")
+            bottomCard("Graphics", "Quality · FPS", "display", "graphics")
+            bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods")
         }
     }
 
-    private var playLandscape: some View {
+    private func playLandscape(_ width: CGFloat) -> some View {
         VStack(spacing: 16) {
-            HStack(alignment: .bottom, spacing: 24) {
-                heroTitle.frame(maxWidth: 360, alignment: .leading)
-                Spacer(minLength: 8)
-                roomPanel.frame(width: 368)
+            HStack(alignment: .bottom, spacing: 20) {
+                heroTitle.frame(width: min(340, width * 0.4), alignment: .leading)
+                Spacer(minLength: 0)
+                roomPanel.frame(width: min(368, width * 0.45))
             }
             .frame(maxHeight: .infinity, alignment: .bottom)
             bottomCards
         }
-        .padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 16)
+        .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 16)
     }
 
     private var playPortrait: some View {
@@ -645,12 +638,12 @@ private struct LauncherView: View {
                 heroTitle
                 roomPanel
                 HStack(spacing: 12) {
-                    bottomCard("Multiplayer", "Battle • Trade", "person.2.fill", "multiplayer")
+                    bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer")
                     bottomCard("Controls", "Touch layout", "gamecontroller.fill", "controls")
                 }
                 HStack(spacing: 12) {
-                    bottomCard("Graphics", "Quality • FPS", "display", "graphics")
-                    bottomCard("Game Mods", "Skins • More", "puzzlepiece.extension.fill", "mods")
+                    bottomCard("Graphics", "Quality · FPS", "display", "graphics")
+                    bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods")
                 }
             }.padding(24)
         }
@@ -681,7 +674,6 @@ private struct LauncherView: View {
                 .buttonStyle(.borderedProminent).tint(theme.accent)
             }
             .padding(.horizontal, 24).padding(.vertical, 12)
-            .background(Color.black.opacity(0.25))
             ScrollView {
                 VStack(spacing: 12) {
                     Box(inset: false) {
@@ -716,10 +708,11 @@ private struct LauncherView: View {
                         }
                     }
                 }
+                .frame(maxWidth: 760)
                 .padding(.horizontal, 24).padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
             }
         }
-        .background(Color.black.opacity(0.35))
     }
 
     private var advancedPage: some View {
@@ -732,11 +725,12 @@ private struct LauncherView: View {
                 Text("Advanced settings").font(.headline).lineLimit(1)
                 Spacer(minLength: 8)
             }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-            .background(Surface.ground)
-            .overlay(alignment: .bottom) { Divider() }
+            .padding(.horizontal, 24).padding(.vertical, 12)
+            .foregroundStyle(.white)
             ScrollView {
                 AdvancedSettingsContent(m: m)
+                    .frame(maxWidth: 760)
+                    .frame(maxWidth: .infinity)
             }
         }
     }
