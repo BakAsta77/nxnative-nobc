@@ -129,7 +129,7 @@ private struct RoomCodeRow: View {
         else if mode == "host", let host = freshHostRoom() {
             setenv("DM_ROOM", host.code, 1); setenv("DM_LANYWHERE_TOKEN", String(host.token), 1)
         } else { unsetenv("DM_ROOM") }
-        fputs("launcher: DM_NETWORK=lanywhere mode=\(mode) DM_ROOM=\(String(cString: getenv("DM_ROOM") ?? "(host/create)"))\n", stderr)
+        fputs("launcher: DM_NETWORK=lanywhere mode=\(mode) DM_ROOM=\(getenv("DM_ROOM").map { String(cString: $0) } ?? "(host/create)")\n", stderr)
     }
 
     /// Host room pre-created from the launcher: server assigns the code on
