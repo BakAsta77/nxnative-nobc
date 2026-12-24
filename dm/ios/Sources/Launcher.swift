@@ -366,6 +366,7 @@ private struct LauncherView: View {
     @State private var cloudFolder = ""
     @State private var cloudNote = ""
     @State private var showingMods = false
+    @State private var showingCheats = false
     @State private var hudChoice = SwordHUDRow.saved
     @State private var roomEnabled = RoomCodeRow.savedEnabled
     @State private var roomMode = RoomCodeRow.savedMode
@@ -411,6 +412,7 @@ private struct LauncherView: View {
         .tint(theme.accent)
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showingMods) { ModManagerView() }
+        .sheet(isPresented: $showingCheats) { CheatManagerView() }
         // Native fileImporter above the landscape/portrait split: presents UIDocumentPickerViewController directly (not embedded as a child of a SwiftUI sheet host), avoids per-row Section modifiers (LNPANDY/NX2Apple#315), and keeps picker identity across orientation changes (seedds/nxnative#3278).
         .fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
             switch result {
@@ -552,6 +554,7 @@ private struct LauncherView: View {
         Button {
             card = value
             if value == "mods" { showingMods = true }
+            if value == "cheats" { showingCheats = true }
                     } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon)
@@ -588,15 +591,23 @@ private struct LauncherView: View {
     // Two cards side by side, stacked when the width would truncate them
     // (small portrait phones, narrow split view).
     @ViewBuilder private func bottomCards(width: CGFloat, compact: Bool = true) -> some View {
-        if width < 370 {
+        // Three cards (Sword adds Cheats) need ~560pt side by side or the
+        // titles truncate; below that they stack and the page scrolls.
+        if width < 560 {
             VStack(spacing: 12) {
                 bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact)
                 bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: compact)
+                if SwordCheats.isSword {
+                    bottomCard("Cheats", "Money · Items", "wand.and.stars", "cheats", compact: compact)
+                }
             }
         } else {
             HStack(spacing: 12) {
                 bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact)
                 bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: compact)
+                if SwordCheats.isSword {
+                    bottomCard("Cheats", "Money · Items", "wand.and.stars", "cheats", compact: compact)
+                }
             }
         }
     }
@@ -803,6 +814,7 @@ private struct LauncherView: View {
     private func go(_ choice: String?) {
         asking = nil
         SwordHUDRow.apply(choice: hudChoice, fixedByEnv: m.fixed.contains("DM_HUD"))
+        SwordCheats.apply()
         RoomCodeRow.apply(enabled: roomEnabled, mode: roomMode, code: roomCode, fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
         AccountUsers.applyToEnv()
         if let choice { setenv("DM_SAVE_SYNC_CHOICE", choice, 1); fputs("launcher: DM_SAVE_SYNC_CHOICE=\(choice)\n", stderr) }
