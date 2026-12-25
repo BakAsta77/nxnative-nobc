@@ -140,6 +140,8 @@ Shows the frames per second at the top left.
 
 If another nxnative player is missing, enter their local IPv4 address under **Players on this network** (under Advanced settings on Mac). Separate multiple addresses with commas. Players on the same Wi-Fi find each other without addresses: each game serves a small HTTP page that says which game and protocol it runs, advertises it as `_http._tcp`, and adds another player only after that page answers. Players of two different games find each other too when the games can play together over local wireless (their control data list the same local communication ID). Discovery uses Wi-Fi only. Each manual address must belong to a subnet directly connected to the device. Apple's local network privacy rules ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)) allow only Bonjour types listed in the host app's `NSBonjourServices`; nxnative's apps and stock LiveContainer both list `_http._tcp`.
 
+**Online room (Pokémon Sword).** The Sword launcher's **Online Room** card plays over the internet instead of one Wi-Fi: the host taps **Generate Code**, taps **Play** promptly, and the friend enters the 6-letter code under **Join** before **Play**; then both use the game's own Y-Comm local trade/battle. The host must stay in game while the friend joins. In `env.txt` this is `DM_NETWORK=lanywhere` with `DM_ROOM=<6-letter code>` to join, or `DM_ROOM` unset to create a room (the code is in the log); `DM_LANYWHERE_NICK` sets the nickname (default from `DM_USER`), and `DM_LANYWHERE_SERVER=host:port` / `DM_LANYWHERE_GAME_ID` override the relay and its game check. The launcher's own saved picks are `launcher.DM_LANYWHERE` / `launcher.DM_ROOM` / `launcher.DM_ROOM_MODE` in UserDefaults, not env variables; an env.txt `DM_ROOM` or `DM_NETWORK` wins over them. See [Sword LANywhere transport](lanywhere-multiplayer.md).
+
 Every install gives **User 1** the same local account ID, so in games that tell LAN players apart by account ID (such as EA SPORTS FC 26), two devices on User 1 can end up controlling the same player. Add and choose a different [User](#user) on each device (for example, User 1 on one device and User 2 on the next, or `DM_USER=2` in `env.txt`).
 
 ### Touch feedback
@@ -367,6 +369,8 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 |---|---|---|
 | Frame rate | `DM_FPS_TARGET` | `30`, `40` (Ocarina of Time, a 120 Hz screen), `60`, `120` (games with `fps_max 120`) |
 | Frame rate (games that step by elapsed time) | `DM_FPS` | `0` Auto, `30` |
+| Frame generation | `DM_FRAMEGEN` | `1`, `0` (with 30 fps, NVN games) |
+| Dynamic resolution | `DM_DYNAMIC_RESOLUTION` | `1`, `0` (games whose resolution control the app can hold) |
 | Render scale | `DM_RENDER_SCALE` | `0.5` to `1.0` (Hades II: to `3.0`) |
 | Console mode | `DM_OPMODE` | `1` docked, `0` handheld |
 | TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` (docked Switch 2 games: what `vi` and `oe` report as the TV) |
@@ -393,8 +397,15 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Keyboard mode (Mac) | `DM_KBD_PLAYER` | `default` (Shared), `separate` (Separate), `each` (Per keyboard), `own` |
 | Controllers in the background (Mac) | `DM_PAD_BACKGROUND` | `1`, `0` |
 | Left / Right stick dead zone | `DM_STICK_DEADZONE_L`, `DM_STICK_DEADZONE_R` | `default` (backend default), `0` (off), or a whole percent `1` to `50` |
-| LAN play | `DM_NETWORK` | `lan`, `off` |
+| LAN play | `DM_NETWORK` | `lan`, `off`; `lanywhere` = Sword online room (below) |
 | Players on this network | `DM_LAN_PEERS` | comma-separated IPv4 addresses on this LAN (`lan` only) |
+| Online room code (Sword) | `DM_ROOM` | 6-letter code to join a LANywhere room (`DM_NETWORK=lanywhere`); unset creates one |
+| Online room nickname / relay | `DM_LANYWHERE_NICK`, `DM_LANYWHERE_SERVER`, `DM_LANYWHERE_GAME_ID` | nickname; `host:port` relay override; game check ID (`0` = none, both sides equal if set) |
+| Touch HUD (Sword) | `DM_HUD` | `sword` custom HUD, `classic` |
+| Motion controls (iPhone and iPad) | `DM_MOTION` | `1`, `0` |
+| Microphone (Mac) | `DM_MIC`, `DM_MIC_GAIN` | `1`, `0`; gain `1` to `8` |
+| Cheats folder | `DM_CHEATS` | folder of Atmosphère cheat files (`<build ID>.txt`); the launcher Cheats card and in-game **Cheats** menu toggle them |
+| Discord activity (fork, iPhone) | `DM_DISCORD` | `1`, `0` (see [Discord activity](fork-discord.md)) |
 | Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` |
 | Game's upscaler | `DM_UPSCALER` | `game`, `metalfx` |
 | HDR | `DM_HDR` | `0` Off, `1` BT.2446, `2` Game's HDR |

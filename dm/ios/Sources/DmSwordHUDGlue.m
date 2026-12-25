@@ -60,6 +60,7 @@ static int axis(float v) { if (!isfinite(v)) v = 0; return (int)lrintf(MAX(-1, M
 }
 - (void)editBegin:(NSNotification *)note {
     (void)note;   // gear menu -> Edit Touch Controls while the Sword HUD is up
+    if (self.hud.hidden) return;   // Tap/controller: no editor over hidden controls
     [self.hud beginEditing];
 }
 @end
@@ -89,7 +90,8 @@ DmSwordHUDView *dm_sword_hud_attach(UIView *parent, id<DmSwordHUDDelegate> deleg
         [NSNotificationCenter.defaultCenter addObserver:impl selector:@selector(editBegin:)
             name:@DM_TOUCH_EDIT_NOTIFICATION object:nil];
     }
-    dm_gamepad_hud_mode(true);   // classic controls off, classic gear centred under the HUD gear
+    hud.hidden = dm_pad_tap();   // saved Tap mode: the HUD must not show over it, even if the pad posts before this attach
+    dm_gamepad_hud_mode(true);   // classic controls off, classic gear centred under the HUD gear; posts the current hidden state
     fprintf(stderr, "hud: Sword custom touch HUD on (DM_HUD=sword)\n");
     return hud;
 }

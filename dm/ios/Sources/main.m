@@ -152,11 +152,18 @@ static void add_document_mods(NSString *doc, NSMutableArray<NSString *> *overlay
         fprintf(stderr, "boot: invalid mod selection; Documents mods disabled\n");
         return;
     }
+    // Sets + a running length: containsObject: scans and re-joining the whole overlay
+    // for every mod made this quadratic in the number of mod folders.
+    NSSet<NSString *> *nameSet = [NSSet setWithArray:names];
+    NSSet *orderSet = order ? [NSSet setWithArray:order] : nil;
+    NSSet *enabledSet = enabled ? [NSSet setWithArray:enabled] : nil;
     NSMutableOrderedSet<NSString *> *ordered = [NSMutableOrderedSet orderedSet];
-    for (id name in order) if ([name isKindOfClass:NSString.class] && [names containsObject:name]) [ordered addObject:name];
+    for (id name in order) if ([name isKindOfClass:NSString.class] && [nameSet containsObject:name]) [ordered addObject:name];
     [ordered addObjectsFromArray:names]; // newly copied folders remain enabled by default
+    NSUInteger specLen = 0;
+    for (NSString *root in overlay) specLen += strlen(root.fileSystemRepresentation ?: "") + 1;
     for (NSString *name in ordered) {
-        if (order && [order containsObject:name] && ![enabled containsObject:name]) continue;
+        if (order && [orderSet containsObject:name] && ![enabledSet containsObject:name]) continue;
         if ([name hasPrefix:@"."]) continue;
         NSString *mod = [mods stringByAppendingPathComponent:name];
         NSString *root = [mod stringByAppendingPathComponent:@"romfs"];
@@ -167,14 +174,14 @@ static void add_document_mods(NSString *doc, NSMutableArray<NSString *> *overlay
             fprintf(stderr, "boot: skipping mod %s (expected a romfs directory and a colon-free path)\n", name.UTF8String);
             continue;
         }
-        [overlay insertObject:root atIndex:at];
-        NSString *spec = [overlay componentsJoinedByString:@":"];
-        const char *path = spec.fileSystemRepresentation;
-        if (!path || strlen(path) >= 4096) {
-            [overlay removeObjectAtIndex:at];
+        const char *rootPath = root.fileSystemRepresentation;
+        NSUInteger rootLen = rootPath ? strlen(rootPath) : 0;
+        if (!rootPath || specLen + rootLen >= 4096) {   // joined length, tracked incrementally
             fprintf(stderr, "boot: skipping mod %s (overlay list too long)\n", name.UTF8String);
             continue;
         }
+        [overlay insertObject:root atIndex:at];
+        specLen += rootLen + 1;
         fprintf(stderr, "boot: Documents mod folder %s\n", name.UTF8String);
         at++;
     }

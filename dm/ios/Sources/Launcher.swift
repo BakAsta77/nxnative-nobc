@@ -25,9 +25,7 @@ private struct LauncherTheme {
     let washBottom: Color
     let tagline: String
     let subtitle: String
-    /// Show the bundled per-title app icon as faded hero art behind the
-    /// launcher (Sword's icon is Zacian, its legendary). Code-only: the art
-    /// already ships in the bundle, no extra asset is added.
+    /// Show the animated GIF hero background behind the launcher (Sword).
     let heroArt: Bool
 
     static var current: LauncherTheme {
@@ -54,40 +52,6 @@ private struct LauncherTheme {
         }
     }
 }
-
-/// The bundled app icon, loaded once for the hero background. Asset-catalog
-/// icons are not reliably reachable by name, so try the icon file list from
-/// Info.plist, then the catalog name, then the loose AppIcon PNGs Xcode
-/// stages in the bundle root (largest first). Decoded a single time and
-/// drawn statically: no blur, material or shadow, so scrolling stays smooth.
-private enum LauncherArt {
-    static let icon: UIImage? = load()
-
-    private static func load() -> UIImage? {
-        if let icons = info("CFBundleIcons") as? [String: Any],
-           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
-           let files = primary["CFBundleIconFiles"] as? [String] {
-            for name in files.reversed() {
-                if let image = UIImage(named: name) { return image }
-            }
-        }
-        if let image = UIImage(named: "AppIcon") { return image }
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: Bundle.main.bundleURL, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        let pngs = urls.filter {
-            $0.lastPathComponent.hasPrefix("AppIcon") && $0.pathExtension.lowercased() == "png"
-        }.sorted {
-            let a = (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            let b = (try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            return a > b
-        }
-        for url in pngs {
-            if let image = UIImage(contentsOfFile: url.path) { return image }
-        }
-        return nil
-    }
-}
-
 
 /// Animated GIF launcher background (Sword): frames decoded once with
 /// ImageIO from the embedded GIF (LauncherGIFData.swift) and played by a
@@ -120,7 +84,14 @@ private struct LauncherGIFBackground: UIViewRepresentable {
     }()
 
     func makeUIView(context: Context) -> UIImageView {
-        let view = UIImageView(image: Self.image)
+        // animationImages (not just an animated `image`): stopAnimating /
+        // startAnimating only cycle animationImages, so toggling the
+        // animation off and back on restarts instead of freezing on
+        // frame one. `image` is the still shown while stopped.
+        let view = UIImageView(image: Self.image?.images?.first ?? Self.image)
+        view.animationImages = Self.image?.images
+        view.animationDuration = Self.image?.duration ?? 0
+        view.animationRepeatCount = 0
         view.contentMode = .scaleAspectFill
         view.clipsToBounds = true
         view.isUserInteractionEnabled = false
@@ -129,12 +100,16 @@ private struct LauncherGIFBackground: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UIImageView, context: Context) {
+        if view.animationImages == nil, let frames = Self.image?.images {
+            view.animationImages = frames
+            view.animationDuration = Self.image?.duration ?? 0
+            view.animationRepeatCount = 0
+            view.image = frames.first
+        }
         if animated {
-            if view.image !== Self.image { view.image = Self.image }
             if !view.isAnimating { view.startAnimating() }
         } else {
             view.stopAnimating()
-            view.image = Self.image?.images?.first ?? Self.image
         }
     }
 }
@@ -281,7 +256,7 @@ private struct LauncherAnimationRow: View {
     }
 }
 
-/// LANywhere Online Room: explicit Host (Generate Code in launcher; Play within 60s) vs Join (enter host's 6-letter code). Persists as
+/// LANywhere Online Room: explicit Host (Generate Code in launcher; Play within the window below) vs Join (enter host's 6-letter code). Persists as
 /// launcher.DM_ROOM / launcher.DM_LANYWHERE / launcher.DM_ROOM_MODE;
 /// env.txt DM_ROOM/DM_NETWORK win.
 private struct RoomCodeRow: View {
@@ -289,6 +264,10 @@ private struct RoomCodeRow: View {
     @Binding var mode: String   // "host" | "join"
     @Binding var code: String
     let fixedByEnv: Bool
+    /// Seconds a generated host code stays usable from the launcher. The
+    /// relay keeps the seat ~60s; 50 leaves margin for Play/startup, and
+    /// every label/alert uses this one value so they cannot disagree.
+    static let hostWindow: TimeInterval = 50
     static var savedEnabled: Bool { UserDefaults.standard.bool(forKey: "launcher.DM_LANYWHERE") }
     static var savedCode: String {
         if let env = getenv("DM_ROOM") { return String(cString: env).uppercased() }
@@ -306,24 +285,35 @@ private struct RoomCodeRow: View {
         let clean = code.uppercased().filter { $0.isLetter || $0.isNumber }
         UserDefaults.standard.set(clean, forKey: "launcher.DM_ROOM")
         guard enabled else { unsetenv("DM_ROOM"); unsetenv("DM_LANYWHERE_TOKEN"); return }
+        // An incomplete join code or an ungenerated/expired host code must
+        // not fall through to the backend with no DM_ROOM: that silently
+        // creates a fresh room nobody has the code for. Leave DM_NETWORK
+        // as model.apply() set it (lan/off) and say so in the log. Play
+        // blocks earlier with an alert; this covers DM_LAUNCHER=0.
+        let host = mode == "host" ? freshHostRoom() : nil
+        guard (mode == "join" && clean.count == 6) || host != nil else {
+            unsetenv("DM_ROOM"); unsetenv("DM_LANYWHERE_TOKEN")
+            fputs("launcher: Online Room on but \(mode == "join" ? "join code is not 6 characters" : "no fresh host code"); not starting a room\n", stderr)
+            return
+        }
         setenv("DM_NETWORK", "lanywhere", 1)
         unsetenv("DM_LANYWHERE_TOKEN")
-        if mode == "join" && clean.count == 6 { setenv("DM_ROOM", clean, 1) }
-        else if mode == "host", let host = freshHostRoom() {
+        if mode == "join" { setenv("DM_ROOM", clean, 1) }
+        else if let host {
             setenv("DM_ROOM", host.code, 1); setenv("DM_LANYWHERE_TOKEN", String(host.token), 1)
-        } else { unsetenv("DM_ROOM") }
+        }
         fputs("launcher: DM_NETWORK=lanywhere mode=\(mode) DM_ROOM=\(getenv("DM_ROOM").map { String(cString: $0) } ?? "(host/create)")\n", stderr)
     }
 
     /// Host room pre-created from the launcher: server assigns the code on
     /// CREATE; we keep code+token and hand them to the backend, which RESUMEs
-    /// the same seat (60s grace) when Play is pressed promptly.
+    /// the same seat (60s grace) when Play is pressed within hostWindow.
     static func freshHostRoom() -> (code: String, token: UInt32)? {
         let d = UserDefaults.standard
         guard let code = d.string(forKey: "launcher.DM_HOST_CODE"), code.count == 6 else { return nil }
         let token = UInt32(exactly: d.integer(forKey: "launcher.DM_HOST_TOKEN")) ?? 0
         let at = d.double(forKey: "launcher.DM_HOST_AT")
-        guard token != 0, Date().timeIntervalSince1970 - at < 50 else { return nil }
+        guard token != 0, at > 0, Date().timeIntervalSince1970 - at < hostWindow else { return nil }
         return (code, token)
     }
     static func createHostRoom(completion: @escaping (String?) -> Void) {
@@ -373,16 +363,20 @@ private struct RoomCodeRow: View {
     @State private var hostCode: String? = RoomCodeRow.freshHostRoom()?.code
     @State private var creating = false
     @State private var createFailed = false
+    @State private var hostExpired = false
     private let theme = LauncherTheme.current
 
     private var subtitle: String {
         if fixedByEnv { return "Set by env.txt (DM_ROOM)" }
         if !enabled { return "Turn on to host or join" }
         if mode == "host" {
-            if hostCode != nil { return "Share the code, then Play within 60s" }
+            if hostCode != nil { return "Share the code, then Play within \(Int(RoomCodeRow.hostWindow))s" }
+            if hostExpired { return "Code expired — generate a new one" }
             return createFailed ? "Could not create room — try again" : "Generate a code and share it"
         }
-        return "Enter the host's 6-letter code"
+        let entered = code.uppercased().filter { $0.isLetter || $0.isNumber }.count
+        if entered == 6 { return "Ready — press Play" }
+        return entered == 0 ? "Enter the host's 6-letter code" : "Enter all 6 characters (\(entered)/6)"
     }
 
     private func segment(_ title: String, _ value: String) -> some View {
@@ -422,7 +416,7 @@ private struct RoomCodeRow: View {
                             .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                             .lineLimit(1).fixedSize()
                         InfoButton(title: "Online Room",
-                                   text: "Play over the internet: Host taps Generate Code and shares it; Join enters that 6-letter code here. Host presses Play within 60 seconds of generating. Then Y-Comm Link Trade with the same trade code.")
+                                   text: "Play over the internet: Host taps Generate Code and shares it; Join enters that 6-letter code here. Host presses Play within \(Int(RoomCodeRow.hostWindow)) seconds of generating. Then Y-Comm Link Trade with the same trade code.")
                     }
                     Text(subtitle)
                         .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1).minimumScaleFactor(0.8)
@@ -445,9 +439,9 @@ private struct RoomCodeRow: View {
                 Spacer(minLength: 0)
                 if mode == "host" {
                     Button {
-                        creating = true; createFailed = false
+                        creating = true; createFailed = false; hostExpired = false
                         RoomCodeRow.createHostRoom { code in
-                            creating = false; hostCode = code; createFailed = code == nil
+                            creating = false; hostCode = code; createFailed = code == nil; hostExpired = false
                             if code != nil { enabled = true }
                         }
                     } label: {
@@ -474,7 +468,9 @@ private struct RoomCodeRow: View {
                         .multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.08)))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(enabled ? theme.accent.opacity(0.55) : Color.white.opacity(0.12), lineWidth: 1))
+                            .strokeBorder(!enabled ? Color.white.opacity(0.12)
+                                          : code.count == 6 ? theme.secondary.opacity(0.7)
+                                          : code.isEmpty ? theme.accent.opacity(0.55) : Color.orange.opacity(0.8), lineWidth: 1))
                         .disabled(fixedByEnv || !enabled)
                         .opacity(enabled ? 1 : 0.45)
                         .onChange(of: code) { _, v in
@@ -490,7 +486,7 @@ private struct RoomCodeRow: View {
                         .kerning(3).foregroundStyle(.white).lineLimit(1)
                         .textSelection(.enabled)
                     Spacer(minLength: 8)
-                    Text("Play within 60s")
+                    Text("Play within \(Int(RoomCodeRow.hostWindow))s")
                         .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.55))
                         .lineLimit(1)
                     Button { UIPasteboard.general.string = hostCode } label: {
@@ -510,6 +506,17 @@ private struct RoomCodeRow: View {
                     .strokeBorder(theme.accent.opacity(0.35), lineWidth: 1))
             }
         }
+        // A shown host code must not outlive its window: clear it (with an
+        // "expired" subtitle) instead of leaving a dead code shareable.
+        .task(id: hostCode) {
+            guard let shown = hostCode else { return }
+            while RoomCodeRow.freshHostRoom()?.code == shown {
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+            }
+            if hostCode == shown { hostCode = nil; hostExpired = true }
+        }
+        .onAppear { if hostCode != nil, RoomCodeRow.freshHostRoom() == nil { hostCode = nil; hostExpired = true } }
     }
 }
 
@@ -792,13 +799,16 @@ private struct LauncherView: View {
                     fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
             .padding(16)
             .launcherGlass(radius: 20)
+            .id("onlineRoom")
     }
 
-    private func bottomCard(_ title: String, _ sub: String, _ icon: String, _ value: String, compact: Bool = false) -> some View {
+    private func bottomCard(_ title: String, _ sub: String, _ icon: String, _ value: String, compact: Bool = false,
+                            action: (() -> Void)? = nil) -> some View {
         Button {
             card = value
             if value == "mods" { showingMods = true }
             if value == "cheats" { showingCheats = true }
+            action?()
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon)
@@ -831,12 +841,13 @@ private struct LauncherView: View {
 
     // Two cards side by side, stacked when the width would truncate them
     // (small portrait phones, narrow split view).
-    @ViewBuilder private func bottomCards(width: CGFloat, compact: Bool = true) -> some View {
+    @ViewBuilder private func bottomCards(width: CGFloat, compact: Bool = true,
+                                          multiplayer: @escaping () -> Void = {}) -> some View {
         // Three cards (Sword adds Cheats) need ~560pt side by side or the
         // titles truncate; below that they stack and the page scrolls.
         if width < 560 {
             VStack(spacing: 12) {
-                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact)
+                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact, action: multiplayer)
                 bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: compact)
                 if SwordCheats.isSword {
                     bottomCard("Cheats", "Money · Items", "wand.and.stars", "cheats", compact: compact)
@@ -844,7 +855,7 @@ private struct LauncherView: View {
             }
         } else {
             HStack(spacing: 12) {
-                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact)
+                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact, action: multiplayer)
                 bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: compact)
                 if SwordCheats.isSword {
                     bottomCard("Cheats", "Money · Items", "wand.and.stars", "cheats", compact: compact)
@@ -861,6 +872,7 @@ private struct LauncherView: View {
         // panel stack full-width: side by side the room row (Host|Join +
         // Generate Code) does not fit its share and overflows. Content is
         // capped and centred so iPad landscape does not stretch the cards.
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(spacing: 12) {
                 if width < 700 {
@@ -873,26 +885,37 @@ private struct LauncherView: View {
                         roomPanel.frame(width: min(368, width * 0.45))
                     }
                 }
-                bottomCards(width: width)
+                bottomCards(width: width, multiplayer: { openMultiplayer(proxy) })
             }
             .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 12)
             .frame(maxWidth: 1128)
             .frame(maxWidth: .infinity)
         }
+        }
+    }
+
+    /// Multiplayer card: turn the Online Room on (unless env.txt fixed it)
+    /// and bring its panel into view, instead of only highlighting the card.
+    private func openMultiplayer(_ proxy: ScrollViewProxy) {
+        if !m.fixed.contains("DM_ROOM") && !m.fixed.contains("DM_NETWORK") { roomEnabled = true }
+        if reduceMotion { proxy.scrollTo("onlineRoom", anchor: .center) }
+        else { withAnimation(.snappy(duration: 0.3, extraBounce: 0)) { proxy.scrollTo("onlineRoom", anchor: .center) } }
     }
 
     private func playPortrait(_ width: CGFloat) -> some View {
         // Capped and centred like Settings (760pt) so iPad portrait does
         // not stretch the room panel/cards edge to edge.
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 heroTitle()
                 roomPanel
-                bottomCards(width: width, compact: false)
+                bottomCards(width: width, compact: false, multiplayer: { openMultiplayer(proxy) })
             }
             .padding(.horizontal, 20).padding(.vertical, 16)
             .frame(maxWidth: 800)
             .frame(maxWidth: .infinity)
+        }
         }
     }
 
@@ -1060,7 +1083,7 @@ private struct LauncherView: View {
                 roomAlert = "Enter the host's 6-letter code, or turn Online Room off."; return
             }
             if roomMode == "host" && RoomCodeRow.freshHostRoom() == nil {
-                roomAlert = "Generate a new code and press Play within 60 seconds."; return
+                roomAlert = "Generate a code first, then press Play within \(Int(RoomCodeRow.hostWindow)) seconds — or turn Online Room off."; return
             }
         }
         let hud = hudChoice, hudFixed = m.fixed.contains("DM_HUD")
@@ -1080,16 +1103,44 @@ private struct LauncherView: View {
 
 }
 
+/// Saved choices that live outside launcher.json (HUD, cheats, Online
+/// Room, account), applied after model.apply() so the room's DM_NETWORK
+/// wins over the model's lan/off. Used at Play (via launcherPlayOverrides)
+/// and on every no-launcher start, so DM_LAUNCHER=0 does not skip them.
+private func applySavedOverrides(hudFixed: Bool, roomFixed: Bool) {
+    SwordHUDRow.apply(choice: SwordHUDRow.saved, fixedByEnv: hudFixed)
+    SwordCheats.apply()
+    RoomCodeRow.apply(enabled: RoomCodeRow.savedEnabled, mode: RoomCodeRow.savedMode,
+                      code: RoomCodeRow.savedCode, fixedByEnv: roomFixed)
+    AccountUsers.applyToEnv()
+    LanPlay.finish()   // saved DM_NETWORK=lan still starts discovery
+}
+
 // Shows the launcher over the root view controller and calls done once the settings are in the environment; false (done is not called) when there is no launcher
 @_cdecl("dm_show_launcher")
 public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @convention(c) () -> Void) -> Bool {
     // a game of several programs (main.m): the running program's settings, in its dm/p<N>
     let dir = getenv("DM_APP_DM").map { URL(fileURLWithPath: String(cString: $0)) } ?? Bundle.main.resourceURL?.appendingPathComponent("dm")
-    guard let url = dir?.appendingPathComponent("launcher.json"), let data = try? Data(contentsOf: url) else { return false }
-    guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else { fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr); return false }
+    guard let url = dir?.appendingPathComponent("launcher.json"), let data = try? Data(contentsOf: url),
+          let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else {
+        // No settings list to apply, but the saved HUD/cheats/room/account
+        // choices still apply; env-set values stay fixed.
+        fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr)
+        applySavedOverrides(hudFixed: getenv("DM_HUD") != nil,
+                            roomFixed: getenv("DM_ROOM") != nil || getenv("DM_NETWORK") != nil)
+        return false
+    }
     let model = LauncherModel(file.settings)
     gameMenuModel = model   // the in-game menu shows and saves the same choices (GameMenu.swift)
-    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); SwordHUDRow.apply(choice: SwordHUDRow.saved, fixedByEnv: model.fixed.contains("DM_HUD")); SwordCheats.apply(); RoomCodeRow.apply(enabled: RoomCodeRow.savedEnabled, mode: RoomCodeRow.savedMode, code: RoomCodeRow.savedCode, fixedByEnv: model.fixed.contains("DM_ROOM") || model.fixed.contains("DM_NETWORK")); AccountUsers.applyToEnv(); return false }
+    // getenv, not ProcessInfo.environment: main.m setenvs DM_LAUNCHER=0
+    // (env.txt, multi-program restart) after that snapshot was taken.
+    if getenv("DM_LAUNCHER").map({ String(cString: $0) }) == "0" {
+        fputs("launcher: off (DM_LAUNCHER=0)\n", stderr)
+        model.apply(persist: false)
+        applySavedOverrides(hudFixed: model.fixed.contains("DM_HUD"),
+                            roomFixed: model.fixed.contains("DM_ROOM") || model.fixed.contains("DM_NETWORK"))
+        return false
+    }
     let parent = Unmanaged<UIViewController>.fromOpaque(viewController).takeUnretainedValue()
     var host: UIViewController?
     let view = LauncherView(m: model) {

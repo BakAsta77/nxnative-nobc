@@ -127,7 +127,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     for (NSUInteger i = 0; i < kDefCount; i++) {
         NSString *name = @(kDefs[i].name);
-        NSArray<NSNumber *> *p = self.pos[name];
+        // A floating stick held right now has displaced pos[Stick]; its home is what persists.
+        NSArray<NSNumber *> *p = [name isEqualToString:kStick] && self.stickHome ? self.stickHome : self.pos[name];
         if (fabs(p[0].doubleValue - kDefs[i].x) > 1e-4 ||
             fabs(p[1].doubleValue - kDefs[i].y) > 1e-4 ||
             fabs(p[2].doubleValue - 1) > 1e-3)
@@ -137,18 +138,27 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     if (out.count) [ud setObject:out forKey:kLayoutKey];
     else [ud removeObjectForKey:kLayoutKey];
-    [ud setDouble:self.hudScale forKey:kSizeKey];
-    [ud setDouble:self.hudOpacity forKey:kOpacityKey];
-    [ud setBool:self.floatingStick forKey:kFloatingKey];
+    // Defaults are stored as absence, so Reset (which removes the keys) stays reset
+    // instead of Done re-persisting explicit 1.0/1.0/NO values over it.
+    if (fabs(self.hudScale - 1) > 1e-3) [ud setDouble:self.hudScale forKey:kSizeKey];
+    else [ud removeObjectForKey:kSizeKey];
+    if (fabs(self.hudOpacity - 1) > 1e-3) [ud setDouble:self.hudOpacity forKey:kOpacityKey];
+    else [ud removeObjectForKey:kOpacityKey];
+    if (self.floatingStick) [ud setBool:YES forKey:kFloatingKey];
+    else [ud removeObjectForKey:kFloatingKey];
 }
 - (void)resetLayout {
+    [self releaseAllInputs];   // a held floating stick must not restore its old home over the reset
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     [ud removeObjectForKey:kLayoutKey]; [ud removeObjectForKey:kSizeKey];
     [ud removeObjectForKey:kOpacityKey]; [ud removeObjectForKey:kFloatingKey];
     self.hudScale = 1.0; self.hudOpacity = 1.0; self.floatingStick = NO;
-    [self syncEditControls];
     [self loadLayout];
     self.dragName = nil; self.selectedName = nil;
+    // Reset persists at once and becomes the new Cancel snapshot: Cancel after Reset
+    // used to resurrect the pre-reset layout from the edit snapshot.
+    if (self.editing)
+        self.editSnapshot = @{@"scale": @1.0, @"opacity": @1.0, @"floating": @NO, @"layout": @{}};
     [self syncEditControls];
     [self setNeedsDisplay];
 }
@@ -471,7 +481,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     [self syncEditControls];
 }
 - (void)cancelEditing {
-    if (!self.editing) return;
+    if (!self.editing) { [self releaseAllInputs]; return; }
+    [self releaseAllInputs];   // restores a displaced floating stick before the snapshot reload
     NSDictionary *snap = self.editSnapshot;
     if (snap) {
         self.hudScale = [snap[@"scale"] doubleValue];
@@ -583,8 +594,13 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         CGRect joy = [self rectForName:kStick in:safe];
         if (!self.stickTouch && self.floatingStick && p.x < self.bounds.size.width * 0.45) {
             self.stickHome = [self.pos[kStick] copy];
-            self.pos[kStick][0] = @(MIN(MAX((p.x - safe.origin.x) / safe.size.width, 0), 1));
-            self.pos[kStick][1] = @(MIN(MAX((p.y - safe.origin.y) / safe.size.height, 0), 1));
+            CGFloat r = joy.size.width / 2;
+            CGPoint c = CGPointMake(MIN(MAX(p.x, CGRectGetMinX(safe) + MIN(r, safe.size.width / 2)),
+                                        CGRectGetMaxX(safe) - MIN(r, safe.size.width / 2)),
+                                    MIN(MAX(p.y, CGRectGetMinY(safe) + MIN(r, safe.size.height / 2)),
+                                        CGRectGetMaxY(safe) - MIN(r, safe.size.height / 2)));
+            self.pos[kStick][0] = @((c.x - safe.origin.x) / safe.size.width);
+            self.pos[kStick][1] = @((c.y - safe.origin.y) / safe.size.height);
             self.stickTouch = t; [self.touchFeedback impactOccurredWithIntensity:0.4]; [self.touchFeedback prepare]; [self updateStick:t];
         } else if (!self.stickTouch &&
             hypot(p.x - CGRectGetMidX(joy), p.y - CGRectGetMidY(joy)) <= joy.size.width / 2 + 36) {

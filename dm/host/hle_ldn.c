@@ -380,15 +380,16 @@ static int ldn_send_tcp(int fd, int type, const void *data, size_t size, int gue
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             uint64_t now = ldn_now_ms();
-            if (now >= deadline) return -1;
+            if (now >= deadline) { if (sent) shutdown(fd, SHUT_RDWR); return -1; }   // partial frame: stream is desynced, force the peer to drop/rejoin
             struct pollfd p = {.fd = fd, .events = POLLOUT};
             int wait_ms = (int)(deadline - now < 50 ? deadline - now : 50);
             if (guest_wait) dm_thread_native_wait(1);
             int r = poll(&p, 1, wait_ms);
             if (guest_wait) dm_thread_native_wait(0);
-            if (r < 0 && errno != EINTR) return -1;
+            if (r < 0 && errno != EINTR) { if (sent) shutdown(fd, SHUT_RDWR); return -1; }
             continue;
         }
+        if (sent) shutdown(fd, SHUT_RDWR);
         return -1;
     }
     return 0;
@@ -502,9 +503,16 @@ typedef struct {
 } ldn_ap_arg;
 
 static void ldn_ap_broadcast_sync(ldn_ctx *ctx, ldn_client clients[LDN_MAX_CLIENTS], const ldn_netinfo *snap) {
-    for (int i = 0; i < LDN_MAX_CLIENTS; i++) {
-        if (clients[i].fd >= 0 && clients[i].accepted)
-            (void)ldn_send_tcp(clients[i].fd, LDN_PKT_SYNC, snap, sizeof *snap, 0);
+    if (clients != ctx->relay_clients) {
+        // LAN clients are owned by the AP thread, but SetAdvertiseData/SetPolicy broadcast
+        // from a guest thread: dup under relay_mu so a concurrent drop/close cannot make
+        // this send land on a reused fd.
+        int fds[LDN_MAX_CLIENTS], n = 0;
+        pthread_mutex_lock(&ctx->relay_mu);
+        for (int i = 0; i < LDN_MAX_CLIENTS; i++)
+            if (clients[i].fd >= 0 && clients[i].accepted) { int d = dup(clients[i].fd); if (d >= 0) fds[n++] = d; }
+        pthread_mutex_unlock(&ctx->relay_mu);
+        for (int i = 0; i < n; i++) { (void)ldn_send_tcp(fds[i], LDN_PKT_SYNC, snap, sizeof *snap, 0); close(fds[i]); }
     }
     if (dm_net_relay_enabled()) {   // relay stations have no TCP fd; Sync is UDP to :11454, sent 3x (lossy path)
         uint32_t peers[LDN_MAX_CLIENTS];
@@ -565,13 +573,20 @@ static int ldn_ap_accept_node(ldn_ctx *ctx, ldn_client clients[LDN_MAX_CLIENTS],
     if (policy == LDN_POLICY_DENY) allowed = 0;
     else if (policy == LDN_POLICY_BLACKLIST && ldn_mac_in_filter(ctx, &mac)) allowed = 0;
     else if (policy == LDN_POLICY_WHITELIST && !ldn_mac_in_filter(ctx, &mac)) allowed = 0;
-    if (allowed && ctx->info.ldn.node_count < ctx->info.ldn.node_count_max) {
-        int lim = ctx->info.ldn.node_count_max <= 8 ? ctx->info.ldn.node_count_max : 8;
+    int lim = ctx->info.ldn.node_count_max <= 8 ? ctx->info.ldn.node_count_max : 8;
+    if (allowed) {
+        // A station rejoining with a new vip (seat lost) or the same vip after a missed
+        // disconnect must reclaim its old node, not leave a ghost beside a second node.
         for (int i = 1; i < lim; i++) {
-            if (!ctx->info.ldn.nodes[i].is_connected) { slot = i; break; }
+            const ldn_node *old = &ctx->info.ldn.nodes[i];
+            if (old->is_connected && (old->ipv4 == ip_h || !memcmp(old->mac.raw, mac.raw, 6))) { slot = i; break; }
         }
+        if (slot < 1 && ctx->info.ldn.node_count < ctx->info.ldn.node_count_max)
+            for (int i = 1; i < lim; i++)
+                if (!ctx->info.ldn.nodes[i].is_connected) { slot = i; break; }
     }
     if (slot < 1) { pthread_mutex_unlock(&ctx->mu); return -1; }
+    int replacing = ctx->info.ldn.nodes[slot].is_connected;
     ldn_node *dst = &ctx->info.ldn.nodes[slot];
     memset(dst, 0, sizeof *dst);
     dst->ipv4 = ip_h;
@@ -581,13 +596,20 @@ static int ldn_ap_accept_node(ldn_ctx *ctx, ldn_client clients[LDN_MAX_CLIENTS],
     memcpy(dst->user_name, req->user_name, 32);
     dst->user_name[32] = 0;
     dst->lc_version = req->lc_version;
-    ctx->info.ldn.node_count++;
+    if (!replacing) ctx->info.ldn.node_count++;
     ldn_mark_change(&ctx->node_changes[slot], LDN_CHANGE_CONNECT);
     snap = ctx->info;
     ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
 
     pthread_mutex_lock(&ctx->relay_mu);
+    if (clients == ctx->relay_clients)
+        for (int i = 0; i < LDN_MAX_CLIENTS; i++)
+            if (i != ci && ctx->relay_clients[i].accepted && ctx->relay_clients[i].node_slot == slot) {
+                ctx->relay_clients[i].accepted = 0;   // the ghost entry this rejoin replaced
+                ctx->relay_clients[i].node_slot = -1;
+                ctx->relay_clients[i].peer_ip_n = 0;
+            }
     c->accepted = 1;
     c->node_slot = slot;
     pthread_mutex_unlock(&ctx->relay_mu);
@@ -596,6 +618,7 @@ static int ldn_ap_accept_node(ldn_ctx *ctx, ldn_client clients[LDN_MAX_CLIENTS],
     return 0;
 }
 
+static void ldn_stop_ap_locked(ldn_ctx *ctx);
 // ---------- Relay dispatch (runs on the relay recv thread; g_ldn only) ----------
 static void ldn_relay_handler(uint32_t src_n, uint16_t src_port, uint16_t dst_port, const uint8_t *buf, size_t len) {
     ldn_ctx *ctx = &g_ldn;
@@ -621,6 +644,10 @@ static void ldn_relay_handler(uint32_t src_n, uint16_t src_port, uint16_t dst_po
     if (dst_port == LDN_PORT && ptype == LDN_PKT_CONNECT && blen == sizeof(ldn_node)) {
         ldn_node req;
         memcpy(&req, body, sizeof req);
+        if (req.ipv4 && req.ipv4 != ntohl(src_n)) {
+            LOG("ldn: relay connect from %s refused (node ip mismatch)", ldn_ip_str(src_n, ip));
+            return;
+        }
         int ci = -1, dup = 0;
         pthread_mutex_lock(&ctx->relay_mu);
         for (int i = 0; i < LDN_MAX_CLIENTS; i++) {
@@ -636,7 +663,35 @@ static void ldn_relay_handler(uint32_t src_n, uint16_t src_port, uint16_t dst_po
         }
         pthread_mutex_unlock(&ctx->relay_mu);
         if (ci < 0) { LOG("ldn: relay connect from %s refused (no client slot)", ldn_ip_str(src_n, ip)); return; }
-        if (dup) {   // station retried Connect: resend Sync, keep its node slot
+        if (dup) {
+            // Same vip but a different MAC is a different station reusing the address:
+            // drop the ghost and accept this one instead of resyncing the old node.
+            pthread_mutex_lock(&ctx->mu);
+            int slot = -1;
+            pthread_mutex_lock(&ctx->relay_mu);
+            slot = ctx->relay_clients[ci].node_slot;
+            pthread_mutex_unlock(&ctx->relay_mu);
+            int same = slot >= 1 && slot < 8 && ctx->info.ldn.nodes[slot].is_connected &&
+                (ldn_mac_zero(&req.mac) || !memcmp(ctx->info.ldn.nodes[slot].mac.raw, req.mac.raw, 6));
+            pthread_mutex_unlock(&ctx->mu);
+            if (!same) {
+                ldn_ap_drop_client(ctx, ctx->relay_clients, ci);
+                pthread_mutex_lock(&ctx->relay_mu);
+                ctx->relay_clients[ci].fd = -1;
+                ctx->relay_clients[ci].node_slot = -1;
+                ctx->relay_clients[ci].peer_ip_n = src_n;
+                ctx->relay_clients[ci].opened_ms = ldn_now_ms();
+                ctx->relay_clients[ci].rn = 0;
+                pthread_mutex_unlock(&ctx->relay_mu);
+                if (ldn_ap_accept_node(ctx, ctx->relay_clients, ci, &req) < 0) {
+                    pthread_mutex_lock(&ctx->relay_mu);
+                    ctx->relay_clients[ci].peer_ip_n = 0;
+                    pthread_mutex_unlock(&ctx->relay_mu);
+                    LOG("ldn: relay connect from %s refused after ghost drop", ldn_ip_str(src_n, ip));
+                } else LOG("ldn: relay station %s accepted (replaced ghost)", ldn_ip_str(src_n, ip));
+                return;
+            }
+            // station retried Connect: resend Sync, keep its node slot
             pthread_mutex_lock(&ctx->mu);
             ldn_netinfo snap = ctx->info;
             int created = ctx->state == LDN_AP_CREATED;
@@ -667,9 +722,48 @@ static void ldn_relay_handler(uint32_t src_n, uint16_t src_port, uint16_t dst_po
             LOG("ldn: relay station %s disconnected", ldn_ip_str(src_n, ip));
             ldn_ap_drop_client(ctx, ctx->relay_clients, ci);
         }
-        // Host left (MEMBER_LEFT synthesises this): station must not stay "connected" to a dead group
+        // Host left (MEMBER_LEFT synthesises this): station must not stay "connected" to a dead group.
+        // Our own old vip (identity ended: ERROR/expiry/new seat) tears down a stale AP or
+        // station built on that address, so the game recreates/rescans instead of
+        // advertising or trusting a dead identity.
         void *ev = NULL;
+        uint32_t self_peers[LDN_MAX_CLIENTS]; int n_self_peers = 0, self_ap = 0;
         pthread_mutex_lock(&ctx->mu);
+        if (ctx->relay_ap && ctx->state == LDN_AP_CREATED && src_n == dm_relay_vip() &&
+            ctx->info.ldn.nodes[0].ipv4 == ntohl(src_n)) {
+            self_ap = 1;
+            pthread_mutex_lock(&ctx->relay_mu);
+            for (int i = 0; i < LDN_MAX_CLIENTS; i++)
+                if (ctx->relay_clients[i].accepted && ctx->relay_clients[i].peer_ip_n)
+                    self_peers[n_self_peers++] = ctx->relay_clients[i].peer_ip_n;
+            pthread_mutex_unlock(&ctx->relay_mu);
+            ctx->state = LDN_AP;
+            ctx->disconnect_reason = 4;
+            memset(&ctx->info, 0, sizeof ctx->info);
+            memset(ctx->node_changes, 0, sizeof ctx->node_changes);
+            ev = ctx->state_ev;
+            LOG("ldn: relay identity %s ended, stale AP network torn down", ldn_ip_str(src_n, ip));
+        } else if (ctx->relay_sta && (ctx->state == LDN_STA || ctx->state == LDN_STA_CONNECTED)) {
+            int own = src_n == dm_relay_vip();   // backend notifies self before clearing/replacing the vip
+            if (own && ctx->relay_host_n != src_n) {
+                ctx->state = LDN_STA;
+                ctx->disconnect_reason = 4;
+                ctx->relay_host_n = 0;
+                memset(&ctx->info, 0, sizeof ctx->info);
+                ev = ctx->state_ev;
+                LOG("ldn: relay identity %s ended, stale station torn down", ldn_ip_str(src_n, ip));
+            }
+        }
+        if (self_ap) {
+            ldn_stop_ap_locked(ctx);   // mu held, as its contract requires; stations notified after unlocking
+            pthread_cond_broadcast(&ctx->cond);
+            pthread_mutex_unlock(&ctx->mu);
+            for (int i = 0; i < n_self_peers; i++)
+                for (int k = 0; k < 3; k++)
+                    (void)ldn_relay_send_frame(LDN_PKT_RELAY_DISCONNECT, NULL, 0, self_peers[i], LDN_PORT, LDN_SYNC_PORT);
+            if (ev) hle_signal_system_event(ev);
+            return;
+        }
         for (int i = 0; i < ctx->relay_scan_n; i++)
             if (ctx->relay_scan[i].src_n == src_n) ctx->relay_scan[i].at_ms = 0;
         if (ctx->relay_sta && ctx->relay_host_n == src_n &&
@@ -690,6 +784,7 @@ static void ldn_relay_handler(uint32_t src_n, uint16_t src_port, uint16_t dst_po
         ldn_netinfo ni;
         memcpy(&ni, body, sizeof ni);
         ldn_sanitize_netinfo(&ni, ntohl(src_n));
+        if (ni.ldn.nodes[0].ipv4 != ntohl(src_n)) return;   // a ScanResp may only advertise its sender as host
         pthread_mutex_lock(&ctx->mu);
         int slot = -1;
         for (int i = 0; i < ctx->relay_scan_n; i++) {
@@ -717,13 +812,13 @@ static void ldn_relay_handler(uint32_t src_n, uint16_t src_port, uint16_t dst_po
         ldn_sanitize_netinfo(&next, ntohl(src_n));
         void *ev = NULL;
         pthread_mutex_lock(&ctx->mu);
-        if (!ctx->relay_sta || (ctx->relay_host_n && ctx->relay_host_n != src_n) ||
+        if (!ctx->relay_sta || ctx->relay_host_n != src_n ||
             (ctx->state != LDN_STA && ctx->state != LDN_STA_CONNECTED)) {
             pthread_mutex_unlock(&ctx->mu);
-            return;
+            return;   // Sync only from the host we connected to, never any room member
         }
         if (next.ldn.node_count_max > 8 || next.ldn.node_count > next.ldn.node_count_max ||
-            (next.ldn.nodes[0].ipv4 && next.ldn.nodes[0].ipv4 != ntohl(src_n))) {
+            next.ldn.nodes[0].ipv4 != ntohl(src_n)) {
             pthread_mutex_unlock(&ctx->mu);
             LOG("ldn: relay sync from %s rejected (host/count mismatch)", ldn_ip_str(src_n, ip));
             return;
@@ -900,7 +995,10 @@ static void *ldn_ap_thread(void *raw) {
         }
     }
 
-    for (int i = 0; i < LDN_MAX_CLIENTS; i++) if (clients[i].fd >= 0) close(clients[i].fd);
+    pthread_mutex_lock(&ctx->relay_mu);   // guest-thread Sync broadcasts dup under this lock
+    for (int i = 0; i < LDN_MAX_CLIENTS; i++)
+        if (clients[i].fd >= 0) { close(clients[i].fd); clients[i].fd = -1; clients[i].accepted = 0; }
+    pthread_mutex_unlock(&ctx->relay_mu);
     close(udp_fd);
     close(tcp_fd);
     return NULL;
@@ -986,6 +1084,23 @@ static void *ldn_sta_thread(void *raw) {
     return NULL;
 }
 
+// Relay stations have no TCP EOF to learn from: destroying/closing/rejecting must send
+// them the Disconnect frame explicitly, or they stay connected to a ghost group and can
+// never rejoin. Collected under relay_mu, sent with no LDN lock held, x3 like station leave.
+static int ldn_relay_ap_collect_peers(ldn_ctx *ctx, uint32_t peers[LDN_MAX_CLIENTS]) {
+    int n = 0;
+    pthread_mutex_lock(&ctx->relay_mu);
+    for (int i = 0; i < LDN_MAX_CLIENTS; i++)
+        if (ctx->relay_clients[i].accepted && ctx->relay_clients[i].peer_ip_n)
+            peers[n++] = ctx->relay_clients[i].peer_ip_n;
+    pthread_mutex_unlock(&ctx->relay_mu);
+    return n;
+}
+static void ldn_relay_notify_peers(const uint32_t *peers, int n) {
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < 3; k++)
+            (void)ldn_relay_send_frame(LDN_PKT_RELAY_DISCONNECT, NULL, 0, peers[i], LDN_PORT, LDN_SYNC_PORT);
+}
 // ---------- Lifecycle helpers (called with ctx->mu held, release during join) ----------
 static void ldn_stop_ap_locked(ldn_ctx *ctx) {
     if (ctx->relay_ap) {   // no thread/sockets; handler checks state under mu, so clearing here is safe
@@ -1071,6 +1186,8 @@ static Result ldn_init(ldn_ctx *ctx) {
 }
 
 static void ldn_fini(ldn_ctx *ctx) {
+    uint32_t peers[LDN_MAX_CLIENTS];
+    int npeers = ctx->relay_ap ? ldn_relay_ap_collect_peers(ctx, peers) : 0;
     dm_host_mutex_lock(&ctx->mu);
     ldn_stop_ap_locked(ctx);
     ldn_stop_sta_locked(ctx);
@@ -1081,6 +1198,7 @@ static void ldn_fini(ldn_ctx *ctx) {
     memset(&ctx->info, 0, sizeof ctx->info);
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
     pthread_mutex_unlock(&ctx->mu);
+    ldn_relay_notify_peers(peers, npeers);
 }
 
 static int ldn_get_state(ldn_ctx *ctx) {
@@ -1107,6 +1225,8 @@ static Result ldn_open_ap(ldn_ctx *ctx) {
 
 static Result ldn_close_ap(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
+    uint32_t peers[LDN_MAX_CLIENTS];
+    int npeers = ctx->relay_ap ? ldn_relay_ap_collect_peers(ctx, peers) : 0;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP && ctx->state != LDN_AP_CREATED) {
         pthread_mutex_unlock(&ctx->mu);
@@ -1118,6 +1238,7 @@ static Result ldn_close_ap(ldn_ctx *ctx) {
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
     void *ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
+    ldn_relay_notify_peers(peers, npeers);   // stations learn the group is gone and can rejoin a new one
     if (ev) hle_signal_system_event(ev);
     return RES_OK;
 }
@@ -1180,7 +1301,10 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
             .sin_len = sizeof bind_addr,
             .sin_family = AF_INET,
             .sin_port = htons(want_port),
-            .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
+            // Internet mode binds the peer-facing address only: INADDR_ANY would expose
+            // the LDN listeners on every interface (cellular/VPN included).
+            .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK)
+                : dm_net_internet_enabled() ? ip_n : htonl(INADDR_ANY),
         };
         if (ldn_set_sock_defaults(tcp_fd, 1) || ldn_set_sock_defaults(udp_fd, 0) ||
             setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
@@ -1298,6 +1422,8 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
 
 static Result ldn_destroy_network(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
+    uint32_t peers[LDN_MAX_CLIENTS];
+    int npeers = ctx->relay_ap ? ldn_relay_ap_collect_peers(ctx, peers) : 0;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP_CREATED) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ldn_stop_ap_locked(ctx);
@@ -1306,6 +1432,7 @@ static Result ldn_destroy_network(ldn_ctx *ctx) {
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
     void *ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
+    ldn_relay_notify_peers(peers, npeers);
     if (ev) hle_signal_system_event(ev);
     return RES_OK;
 }
@@ -1326,7 +1453,7 @@ static void ldn_send_scan_probes(const ldn_ctx *ctx, int fd, uint32_t local_ip_n
         }
         return;
     }
-    if (bcast_ok) {
+    if (bcast_ok && !dm_net_internet_enabled()) {   // internet mode: unicast probes to typed peers only, no LAN broadcast leak
         uint32_t directed = local_ip_n | ~mask_n;
         if (directed && directed != local_ip_n) {
             struct sockaddr_in b1 = {.sin_len = sizeof b1, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = directed};
@@ -1472,7 +1599,8 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
         .sin_len = sizeof local_bind,
         .sin_family = AF_INET,
         .sin_port = 0,
-        .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
+        .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK)
+            : dm_net_internet_enabled() ? local_ip_n : htonl(INADDR_ANY),
     };
     if (bind(fd, (const struct sockaddr *)&local_bind, sizeof local_bind) < 0) {
         close(fd);
@@ -1861,7 +1989,11 @@ static Result ldn_reject(ldn_ctx *ctx, uint32_t ipv4_h) {
             if (ctx->relay_clients[i].accepted && ctx->relay_clients[i].peer_ip_n == htonl(ipv4_h)) ci = i;
         pthread_mutex_unlock(&ctx->relay_mu);
         pthread_mutex_unlock(&ctx->mu);
-        if (ci >= 0) ldn_ap_drop_client(ctx, ctx->relay_clients, ci);
+        if (ci >= 0) {
+            ldn_ap_drop_client(ctx, ctx->relay_clients, ci);
+            uint32_t peer = htonl(ipv4_h);
+            ldn_relay_notify_peers(&peer, 1);   // the rejected station must learn it was dropped, or it waits on a ghost group
+        }
         return RES_OK;
     }
     int matched = 0;

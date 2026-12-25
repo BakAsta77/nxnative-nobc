@@ -1014,7 +1014,7 @@ static BOOL isDirectScreenTouch(UITouch *t) {
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { if (_editing) [self editTouches:ts phase:2]; else [self endTouches:ts tapped:YES]; }
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { if (_editing) [self editTouches:ts phase:2]; else [self endTouches:ts tapped:NO]; }
-- (void)reset { _selTouch = nil; [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
+- (void)reset { _selTouch = nil; [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; _lCentre = self.stickHome; _rCentre = CGPointZero; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }   // floating centre back home, never saved displaced
 
 // ---- Shapes ----
 static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }
@@ -1247,7 +1247,9 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 
 - (void)postControlsHidden:(BOOL)release {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ [self postControlsHidden:release]; }); return; }
-    if (!_hudMode) return;
+    // Always post, even before hudMode is set: gating on _hudMode dropped the Tap/
+    // controller state when it changed before the Sword HUD attached, leaving the HUD
+    // visible over Tap mode. Only the HUD glue observes this notification.
     [NSNotificationCenter.defaultCenter postNotificationName:@DM_TOUCH_CONTROLS_HIDDEN_NOTIFICATION object:self
         userInfo:@{@"hidden": @(_padOff || _tap), @"release": @(release)}];
 }

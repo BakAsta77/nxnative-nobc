@@ -15,6 +15,11 @@ targets:
       - path: ../../Sources/GameMenu.swift
       - path: ../../Sources/PrewarmUpload.swift
       - path: ../../Sources/LauncherSettings.swift
+      - path: ../../Sources/LauncherRow.swift
+      - path: ../../Sources/CheatManagerView.swift
+      - path: ../../Sources/DmSwordHUD.m
+      - path: ../../Sources/DmSwordHUDGlue.m
+      - path: ../../Sources/DiscordPresence.mm
       - path: ../../Sources/DmGamepad.m
       - path: ../../Sources/front_ios.m
     dependencies:
@@ -29,6 +34,7 @@ targets:
       - sdk: Photos.framework
       - sdk: ImageIO.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: Compression.framework
     info:
       path: Info.plist
       properties:

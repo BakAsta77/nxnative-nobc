@@ -291,7 +291,8 @@ struct SettingLine: View, Equatable {
     }
     private var defaultLabel: String {
         switch s.kind {
-        case "choice": return options.first { $0[0] == s.def }?[1] ?? s.options?.first { $0[0] == s.def }?[1] ?? s.def
+        case "choice": return options.first { $0[0] == s.def }?[1]
+            ?? (s.options ?? []).first { $0.count >= 2 && $0[0] == s.def }?[1] ?? s.def
         case "range": return LauncherModel.rangeLabel(s, Double(s.def) ?? 0, handheld: handheld)
         default: return s.def == s.onValue ? "On" : "Off"
         }
@@ -566,15 +567,16 @@ struct MenuChoice: View {
         func updateNSView(_ b: NSPopUpButton, context: Context) {
             context.coordinator.set = set
             button.view = b
-            if b.itemArray.map(\.title) != options.map({ $0[1] }) {
+            let valid = options.filter { $0.count >= 2 }   // never subscript an unvalidated option row
+            if b.itemArray.map(\.title) != valid.map({ $0[1] }) {
                 b.removeAllItems()
-                for o in options {
+                for o in valid {
                     let item = NSMenuItem(title: o[1], action: nil, keyEquivalent: "")
                     item.representedObject = o[0]
                     b.menu?.addItem(item)
                 }
             }
-            if let i = options.firstIndex(where: { $0[0] == value }), b.indexOfSelectedItem != i { b.selectItem(at: i) }
+            if let i = valid.firstIndex(where: { $0[0] == value }), b.indexOfSelectedItem != i { b.selectItem(at: i) }
             b.isEnabled = context.environment.isEnabled
         }
         func sizeThatFits(_ proposal: ProposedViewSize, nsView b: NSPopUpButton, context: Context) -> CGSize? { b.intrinsicContentSize }
@@ -634,6 +636,8 @@ struct SlidingChoice: View {
     static let width: CGFloat = 184, height: CGFloat = 36
     #endif
 
+    private var validOptions: [[String]] { options.filter { $0.count >= 2 } }   // never subscript an unvalidated option row
+
     private var isKey: Bool {
         #if os(macOS)
         return active != .inactive && enabled
@@ -643,8 +647,8 @@ struct SlidingChoice: View {
     }
 
     var body: some View {
-        let count = max(options.count, 1), cell = Self.width / CGFloat(count)
-        let chosen = options.firstIndex { $0[0] == value } ?? 0, at = held ?? chosen
+        let count = max(validOptions.count, 1), cell = Self.width / CGFloat(count)
+        let chosen = validOptions.firstIndex { $0[0] == value } ?? 0, at = held ?? chosen
         let key = isKey
         let thumb = RoundedRectangle(cornerRadius: 6)
             .frame(width: cell - 4, height: Self.height - 4)
@@ -653,7 +657,7 @@ struct SlidingChoice: View {
         let hitBounds = CGRect(x: -16, y: -24, width: Self.width + 32, height: Self.height + 48)
         ZStack {
             RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.10))
-            if !options.isEmpty {
+            if !validOptions.isEmpty {
                 thumb.foregroundStyle(key ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.primary.opacity(0.18)))
                 labels(cell).foregroundStyle(.primary)
                 if key { labels(cell).foregroundStyle(.white).mask(thumb) }
@@ -666,11 +670,11 @@ struct SlidingChoice: View {
         .contentShape(.rect)
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { drag in
-                guard !options.isEmpty, hitBounds.contains(drag.location) else { held = nil; return }
+                guard !validOptions.isEmpty, hitBounds.contains(drag.location) else { held = nil; return }
                 held = min(max(Int(drag.location.x / cell), 0), count - 1)
             }
             .onEnded { _ in
-                if let held, options.indices.contains(held), held != chosen { set(options[held][0]) }
+                if let held, validOptions.indices.contains(held), held != chosen { set(validOptions[held][0]) }
                 held = nil
             })
         #if os(macOS)
@@ -678,21 +682,21 @@ struct SlidingChoice: View {
         .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 8))
         .onMoveCommand { direction in
             let next = chosen + (direction == .right ? 1 : direction == .left ? -1 : 0)
-            if next != chosen, options.indices.contains(next) { set(options[next][0]) }
+            if next != chosen, validOptions.indices.contains(next) { set(validOptions[next][0]) }
         }
         #endif
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityValue(options.indices.contains(chosen) ? options[chosen][1] : "")
+        .accessibilityValue(validOptions.indices.contains(chosen) ? validOptions[chosen][1] : "")
         .accessibilityAdjustableAction { direction in
             let next = chosen + (direction == .increment ? 1 : -1)
-            if options.indices.contains(next) { set(options[next][0]) }
+            if validOptions.indices.contains(next) { set(validOptions[next][0]) }
         }
     }
 
     private func labels(_ cell: CGFloat) -> some View {
         HStack(spacing: 0) {
-            ForEach(options, id: \.[0]) { Text($0[1]).font(.callout).lineLimit(1).minimumScaleFactor(0.7).frame(width: cell) }
+            ForEach(validOptions, id: \.[0]) { Text($0[1]).font(.callout).lineLimit(1).minimumScaleFactor(0.7).frame(width: cell) }
         }
     }
 }

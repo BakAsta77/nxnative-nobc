@@ -891,7 +891,12 @@ void front_quit_game(void) {
     UIViewController *vc = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
-    if (!vc || vc.isBeingDismissed) { atomic_store(&presenting, 0); LOG("[RED] front end: no window for the quit confirmation"); return; }
+    if (!vc || vc.isBeingDismissed || [vc isKindOfClass:UIAlertController.class]) {
+        atomic_store(&presenting, 0);
+        LOG("[RED] front end: no window for the quit confirmation");
+        return;   // never stack the quit alert on another alert
+    }
+    dm_gamepad_reset();   // held inputs release when the alert appears, not only on Quit
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Quit Game?"
         message:@"Save in the game first — unsaved progress will be lost. The game will be asked to flush its save, then the app will close."
         preferredStyle:UIAlertControllerStyleAlert];
@@ -915,14 +920,22 @@ void front_quit_game(void) {
 void front_save_failed(int err) {
     LOG("front end: save data write failed errno=%d, telling the player", err);
     dispatch_async(dispatch_get_main_queue(), ^{
+        static _Atomic int presenting;
+        if (atomic_exchange(&presenting, 1)) return;   // repeated save failures coalesce into one alert, never a stack
         UIViewController *vc = nil;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
         while (vc.presentedViewController) vc = vc.presentedViewController;
-        if (!vc) { LOG("[RED] front end: no window for the save-failure alert errno=%d", err); return; }
+        if (!vc || vc.isBeingDismissed || [vc isKindOfClass:UIAlertController.class]) {
+            atomic_store(&presenting, 0);
+            LOG("[RED] front end: no window for the save-failure alert errno=%d", err);
+            return;
+        }
         NSString *m = err == ENOSPC ? @"Storage is full, so progress was not saved. Free up space and save again."
                                     : [NSString stringWithFormat:@"Saving failed (errno %d); progress was not saved.", err];
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Save failed" message:m preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *x) { (void)x; atomic_store(&presenting, 0); }]];
+        dm_gamepad_reset();
         [vc presentViewController:a animated:YES completion:nil];
     });
 }

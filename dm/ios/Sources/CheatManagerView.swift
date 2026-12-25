@@ -313,8 +313,13 @@ enum SwordCheats {
         guard isSword else { return true }
         let fm = FileManager.default
         let file = folder.appendingPathComponent("\(buildID).txt")
-        if fm.fileExists(atPath: file.path),
-           (try? String(contentsOf: file, encoding: .utf8)).map({ !$0.contains(marker) }) ?? true {
+        // Only the head is read: our file starts with the marker, and a
+        // player-placed file of any size must not be loaded whole.
+        let head = (try? FileHandle(forReadingFrom: file)).flatMap { handle -> String? in
+            defer { try? handle.close() }
+            return (try? handle.read(upToCount: 8192)).map { String(decoding: $0, as: UTF8.self) }
+        }
+        if fm.fileExists(atPath: file.path), !(head?.contains(marker) ?? false) {
             fputs("launcher: cheats: custom \(buildID).txt kept, toggles not written\n", stderr)
             return false
         }
@@ -565,17 +570,26 @@ struct CheatManagerView: View {
                     guard let url = urls.first else { return }
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                    if size > 2_000_000 {
+                    // Bounded read: never load the whole picked file on a
+                    // size hint alone (missing/lying sizes read unbounded).
+                    let limit = 2_000_000
+                    let data = (try? FileHandle(forReadingFrom: url)).flatMap { handle -> Data? in
+                        defer { try? handle.close() }
+                        return try? handle.read(upToCount: limit + 1)
+                    }
+                    if let data, data.count > limit {
                         message = "That file is too large for a cheat file."
                         messageIsError = true
-                    } else if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
+                    } else if let data, let text = String(data: data, encoding: .utf8), !text.isEmpty {
                         importText(text, fileName: url.lastPathComponent)
                     } else {
                         message = "Could not read that file as text."
                         messageIsError = true
                     }
                 case .failure(let error):
+                    // Cancelling the picker is not an error to show in red.
+                    let ns = error as NSError
+                    if error is CancellationError || (ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) { return }
                     message = error.localizedDescription
                     messageIsError = true
                 }

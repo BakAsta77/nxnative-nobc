@@ -240,6 +240,8 @@ static void save_old_names(const char *from, const char *to);
 static void vf_invalidate_mount(int mi);
 static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable, const char *overlay, int sync_user) {
     const char *ov = overlay && *overlay ? overlay : "";
+    if (strlen(ov) >= sizeof g_mnt[0].overlay)
+        LOG("[RED] fs mount %s: overlay list is %zu bytes, past the %zu-byte buffer; trailing mod folders will be truncated", name, strlen(ov), sizeof g_mnt[0].overlay);
     pthread_once(&g_txn_lock_once, txn_locks_init);
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     int back = -1, root = -1;
@@ -2024,19 +2026,35 @@ static void log_document_mod_open(const char *guest, const char *host) {
     if (!root || !*root) return;
     size_t n = strlen(root);
     if (strncmp(host, root, n) || host[n] != '/') return;
+    // Dedup by hash+length, not a truncated copy: paths past 1023 bytes never matched
+    // their stored prefix (duplicate log lines), and past 256 files the log silently
+    // stopped, truncating the mod manager's previous-session view without a word.
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static char seen[256][1024];
+    static uint64_t seen[4096];
+    static size_t seen_len[4096];
     static size_t count;
-    int report = 0;
+    static int truncated_logged;
+    uint64_t h = 1469598103934665603ull;
+    size_t host_len = strlen(host);
+    for (const unsigned char *p = (const unsigned char *)host; *p; p++) { h ^= *p; h *= 1099511628211ull; }
+    int report = 0, truncated = 0;
+    size_t truncated_at = 0;
     pthread_mutex_lock(&lock);
     size_t i = 0;
-    for (; i < count; i++) if (!strcmp(seen[i], host)) break;
-    if (i == count && count < sizeof seen / sizeof seen[0]) {
-        strlcpy(seen[count++], host, sizeof seen[0]);
-        report = 1;
+    for (; i < count; i++) if (seen[i] == h && seen_len[i] == host_len) break;
+    if (i == count) {
+        if (count < sizeof seen / sizeof seen[0]) {
+            seen[count] = h; seen_len[count] = host_len; count++;
+            report = 1;
+        } else if (!truncated_logged) {
+            truncated_logged = 1;
+            truncated = 1;
+            truncated_at = count;
+        }
     }
     pthread_mutex_unlock(&lock);
     if (report) LOG("[mods] opened %s => %s", guest, host + n + 1);
+    if (truncated) LOG("[mods] opened log truncated at %zu distinct files; further mod files are not recorded", truncated_at);
 }
 HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
     Result (*sdk_open)(uint64_t *, const char *, int) = sdk_path_call(path, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci");

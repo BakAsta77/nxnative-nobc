@@ -142,7 +142,21 @@ unsigned dm_account_users_reload(void) { return 1; }
 int dm_account_parse_user_env(const char *value) { (void)value; return -1; }
 void dm_lan_apply_saved_peers(void) {}
 void dm_lan_discovery_start(void) {}
+void dm_lan_request_access(void) {}
 void dm_lan_discovery_stop(void) {}
+// Cheats (hle_cheats.c): no cheat file is loaded in the harness, so there are no rows;
+// the master switch keeps its real default (on) and remembers a toggle.
+int dm_cheats_found(void) { return 0; }
+int dm_cheats_ncheats(void) { return 0; }
+const char *dm_cheat_name_at(int i) { (void)i; return ""; }
+const char *dm_cheat_why_at(int i) { (void)i; return ""; }
+int dm_cheat_kind_at(int i) { (void)i; return 0; }
+int dm_cheat_flags_at(int i) { (void)i; return 0; }
+int dm_cheat_on_at(int i) { (void)i; return 0; }
+void dm_cheat_toggle(int i) { (void)i; }
+static int g_cheats_master = 1;
+int dm_cheats_master(void) { return g_cheats_master; }
+void dm_cheats_master_set(int on) { g_cheats_master = on ? 1 : 0; }
 int save_sync_flush(int timeout_ms) { (void)timeout_ms; return 1; }
 int front_web_touch(void) { return 0; }
 void dm_session_events_end_boot_failed(void) {}

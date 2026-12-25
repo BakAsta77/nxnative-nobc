@@ -62,7 +62,11 @@ struct ModManagerView: View {
                                         .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer()
-                                if preset.selection == state.selection {
+                                // Enabled order changes when a mod is toggled
+                                // off/on; compare it as a set (order, which
+                                // sets priority, still must match exactly).
+                                if preset.selection.order == state.order,
+                                   Set(preset.selection.enabled) == Set(state.enabled) {
                                     Image(systemName: "checkmark").foregroundStyle(.tint)
                                 }
                             }
@@ -110,7 +114,11 @@ struct ModManagerView: View {
         .fileImporter(isPresented: $picking, allowedContentTypes: [.zip]) { result in
             switch result {
             case .success(let url): install(url)
-            case .failure(let error): if !(error is CancellationError) { notice = error.localizedDescription }
+            case .failure(let error):
+                let ns = error as NSError
+                if !(error is CancellationError) && !(ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) {
+                    notice = error.localizedDescription
+                }
             }
         }
         .alert("Game Mods", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {

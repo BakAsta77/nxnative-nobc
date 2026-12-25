@@ -184,15 +184,32 @@ struct ModStore {
         for entry in entries { try? fm.removeItem(at: entry) }
     }
 
+    // Install limits: enough for large texture mods, bounded so a hostile
+    // or corrupt ZIP cannot exhaust memory/disk or overflow the counters.
+    static let maxEntries = 40_000          // every entry, romfs or not
+    static let maxFiles = 20_000            // installed romfs files
+    static let maxTotalBytes: UInt64 = 4_000_000_000
+    static let maxPathLength = 1024
+    static let maxPathDepth = 32
+
     func install(_ zip: URL) throws {
         let scoped = zip.startAccessingSecurityScopedResource()
         defer { if scoped { zip.stopAccessingSecurityScopedResource() } }
+        if let size = (try? zip.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 0,
+           UInt64(size) > Self.maxTotalBytes {
+            throw ModError("The ZIP is too large to install.")
+        }
         let archive = try Archive(url: zip, accessMode: .read)
         var files: [(Entry, [String])] = []
         var prefix: String?
         var paths = Set<String>()
         var totalBytes: UInt64 = 0
+        var entryCount = 0
         for entry in archive {
+            entryCount += 1
+            guard entryCount <= Self.maxEntries, entry.path.count <= Self.maxPathLength else {
+                throw ModError("The ZIP has too many files to install.")
+            }
             let parts = entry.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
             guard let index = parts.firstIndex(where: { $0.lowercased() == "romfs" }) else { continue }
             if let contents = parts[..<index].firstIndex(where: { ["contents", "titles"].contains($0.lowercased()) }) {
@@ -208,13 +225,16 @@ struct ModStore {
             prefix = candidate
             let relative = Array(parts.dropFirst(index + 1))
             if relative.isEmpty || entry.type == .directory { continue }
-            guard entry.type == .file, !entry.path.contains("\\"),
+            guard entry.type == .file, !entry.path.contains("\\"), relative.count <= Self.maxPathDepth,
                   !relative.contains(where: { $0 == "." || $0 == ".." || $0.contains(":") }) else {
                 throw ModError("The ZIP contains an unsupported file path.")
             }
             guard paths.insert(relative.joined(separator: "/")).inserted else { throw ModError("The ZIP contains duplicate files.") }
-            totalBytes += entry.uncompressedSize
-            guard files.count < 20000, totalBytes <= 4_000_000_000 else { throw ModError("The ZIP is too large to install.") }
+            let (sum, overflow) = totalBytes.addingReportingOverflow(entry.uncompressedSize)
+            guard !overflow, files.count < Self.maxFiles, sum <= Self.maxTotalBytes else {
+                throw ModError("The ZIP is too large to install.")
+            }
+            totalBytes = sum
             files.append((entry, relative))
         }
         guard !files.isEmpty else { throw ModError("No compatible romfs files were found in the ZIP.") }
@@ -232,11 +252,20 @@ struct ModStore {
         let romfs = stage.appendingPathComponent("romfs", isDirectory: true)
         try fm.createDirectory(at: romfs, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stage) }
+        var extractedBytes: UInt64 = 0
         for (entry, relative) in files {
             let destination = relative.reduce(romfs) { $0.appendingPathComponent($1) }
             try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard !fm.fileExists(atPath: destination.path) else { throw ModError("The ZIP contains conflicting files.") }
             _ = try archive.extract(entry, to: destination)
+            // Declared sizes were capped above; verify what actually landed
+            // so a lying header cannot write past the total limit.
+            let actual = ((try? fm.attributesOfItem(atPath: destination.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+            let (sum, overflow) = extractedBytes.addingReportingOverflow(actual)
+            guard !overflow, actual <= entry.uncompressedSize, sum <= Self.maxTotalBytes else {
+                throw ModError("The ZIP is too large to install.")
+            }
+            extractedBytes = sum
         }
         let installed = root.appendingPathComponent(name, isDirectory: true)
         let before = state.selection
