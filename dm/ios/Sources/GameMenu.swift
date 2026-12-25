@@ -110,10 +110,18 @@ private func cheatsMenu() -> UIMenu {
         if on && kind == 0 { onCount += 1 }
         let why = String(cString: dm_cheat_why_at(Int32(i)))
         let detail = SwordCheats.catalogue.first { $0.name == name }?.detail
-        let subtitle: String? = kind == 1 ? "Master code, always on"
-            : !why.isEmpty ? why.trimmingCharacters(in: .whitespaces)
-            : flags & 32 != 0 ? "Apply once"
-            : detail
+        // if/else, not a ternary chain: Swift does not propagate the String? context into a
+        // nested ternary, so String branches vs the String? detail fail to type-check.
+        let subtitle: String?
+        if kind == 1 {
+            subtitle = "Master code, always on"
+        } else if !why.isEmpty {
+            subtitle = why.trimmingCharacters(in: .whitespaces)
+        } else if flags & 32 != 0 {
+            subtitle = "Apply once"
+        } else {
+            subtitle = detail
+        }
         if kind == 0 {
             let index = Int32(i)
             let action = UIAction(title: name, state: on ? .on : .off) { _ in
