@@ -1017,9 +1017,15 @@ private struct LauncherView: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                heroBackground(size: geometry.size)
+        // Hero is a sibling BEHIND the GeometryReader, not inside it:
+        // GeometryReader is sized to the safe area, and a child
+        // .ignoresSafeArea() inside it was clipped back to that
+        // safe-area frame by .clipped(), leaving the dark wash visible
+        // as a frame at the screen edges (V19 screenshot). As a ZStack
+        // sibling with ignoresSafeArea it truly covers the screen.
+        ZStack {
+            heroBackground
+            GeometryReader { geometry in
                 VStack(spacing: 0) {
                     topBar
                     if tab == "settings" {
@@ -1135,15 +1141,14 @@ private struct LauncherView: View {
         }
     }
 
-    private func heroBackground(size: CGSize) -> some View {
+    private var heroBackground: some View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if theme.heroArt {
-                // Full-bleed animated GIF background at full opacity on Play
-                // (dimmed only on Settings): no scrim/glow overlays —
-                // those were the dark frame at the edges in V18.
+                // Full-bleed animated GIF at full opacity on Play (dimmed
+                // on Settings), targeted text scrims below.
                 // NOT .frame(width: size.width, …): `size` is the
                 // GeometryReader's safe-area size, so pinning the GIF to
                 // it left black bars outside the safe area (left/right
@@ -1154,15 +1159,29 @@ private struct LauncherView: View {
                 LauncherGIFBackground(animated: animationOn && !reduceMotion, choice: gifChoice)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea()
-                    .clipped()
                     .opacity(tab == "settings" ? 0.16 : 1)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
+                if tab != "settings" {
+                    // Targeted scrims behind text only (top tabs + left
+                    // title block); right/bottom GIF stays vivid. Full
+                    // opacity with no scrim washed PLAY/SETTINGS/tagline
+                    // out over the bright sky (V19 screenshot).
+                    LinearGradient(colors: [.black.opacity(0.55), .clear],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                    LinearGradient(colors: [.black.opacity(0.50), .black.opacity(0.18), .clear],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
-        .clipped()
         .onAppear { startHeroAnimation() }
         .onChange(of: animationOn) { _, on in
             UserDefaults.standard.set(on, forKey: "launcher.DM_LAUNCHER_ANIMATION")
@@ -1202,7 +1221,7 @@ private struct LauncherView: View {
             VStack(spacing: 5) {
                 Text(title)
                     .font(.system(size: 19, weight: .heavy, design: .rounded)).italic().tracking(1)
-                    .foregroundStyle(selected ? Color.white : Color.white.opacity(0.45))
+                    .foregroundStyle(selected ? Color.white : Color.white.opacity(0.75))
                     .lineLimit(1).minimumScaleFactor(0.8)
                 ZStack {
                     Capsule().fill(selected ? theme.secondary : Color.clear).frame(height: 3)
