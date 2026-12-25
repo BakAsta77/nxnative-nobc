@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -61,6 +62,7 @@ typedef struct {
     uint16_t bound_port;   // host order, relay slots only
     relay_rx *rx_head, *rx_tail;
     int rx_count;
+    int linger_on, linger_secs;   // SO_LINGER shadow for relay sockets (native sockets keep the kernel's)
     int no_offload;   // SO_NO_OFFLOAD (0x4000) | SO_NO_DDP (0x8000) as set: FreeBSD's offload hints, which macOS does not have (dm_net_sockopt)
 } net_slot;
 typedef struct { int fd, slot, nonblock, type, relay; uint64_t generation; int64_t send_ms, recv_ms; } net_ref;
@@ -339,7 +341,6 @@ static void relay_deliver_guest(uint32_t src_n, uint16_t src_port, uint32_t dst_
         nodes[made]->next = NULL; nodes[made]->src_n = src_n; nodes[made]->src_port = src_port; nodes[made]->len = len;
         if (len) memcpy(nodes[made]->data, buf, len);
     }
-    int wake[64], nwake = 0;
     relay_rx *trash[64]; int ntrash = 0;
     int used = 0;
     dm_host_mutex_lock(&g_net_lock);
@@ -355,17 +356,20 @@ static void relay_deliver_guest(uint32_t src_n, uint16_t src_port, uint32_t dst_
         int was_empty = s->rx_count == 0;
         if (s->rx_tail) s->rx_tail->next = node; else s->rx_head = node;
         s->rx_tail = node; s->rx_count++;
-        if (was_empty && s->peer >= 0 && nwake < 64) {
-            int d = dup(s->peer);   // wakeup sent after unlocking, on a dup a Close cannot reuse
-            if (d >= 0) wake[nwake++] = d;
-        }
+        // Wakeup byte is sent under g_net_lock, atomically with the empty->non-empty
+        // transition: byte present iff rx_count > 0. Sending after unlocking let a
+        // receiver's drain eat a newer packet's byte (poll hangs with data queued)
+        // or leave a stale byte behind (poll busy-loops on an empty queue). The peer
+        // end is non-blocking and one byte per socket, so this never blocks; EAGAIN
+        // would mean a byte is already queued, which is the readable state we want.
+        // No wakeup cap: every matching slot (up to NET_SLOTS) is woken.
+        if (was_empty && s->peer >= 0) (void)send(s->peer, "", 1, MSG_DONTWAIT);
         if (!broadcast) break;
     }
     pthread_mutex_unlock(&g_net_lock);
     for (int i = used; i < made; i++) free(nodes[i]);
     free(nodes);
     for (int i = 0; i < ntrash; i++) free(trash[i]);
-    for (int i = 0; i < nwake; i++) { (void)send(wake[i], "", 1, MSG_DONTWAIT); close(wake[i]); }
 }
 static void relay_queue_clear_locked(net_slot *s) {   // g_net_lock held
     if (!s->relay) return;
@@ -494,9 +498,21 @@ static uint32_t g_lw_member_vip[LW_MAX_MEMBERS];                     // network 
 static int g_lw_was_host;                                            // seat 0 (or the launcher's pre-created host seat)
 static int g_lw_force_create;                                        // next hello CREATEs a fresh room (host's room/seat is gone)
 static _Atomic int g_lw_registered;
+static _Atomic int g_lw_seat_confirmed;   // a ROOM frame for the current connection confirmed our seat; REGISTERED alone never opens the gate
+static int g_lw_hello_resume;             // g_lw_lock only: the hello on this connection was RESUME (an ERROR reply then means the seat/token is bad)
 static _Atomic int g_lw_room_dead;   // ERROR ended this session: supervisor breaks and reconnects; the hello choice is in the state above
 static _Atomic int g_lw_retry_wait_ms;   // extra reconnect delay after a rate/cap ERROR, consumed by the supervisor
-static int lw_ready(void) { return atomic_load_explicit(&g_lw_registered, memory_order_acquire) && g_relay_vip_n; }
+static int lw_ready(void) {
+    return atomic_load_explicit(&g_lw_seat_confirmed, memory_order_acquire) &&
+           atomic_load_explicit(&g_lw_registered, memory_order_acquire) && g_relay_vip_n;
+}
+// Close the ready gate. Callers that also change token/code/members/vip do so under
+// g_lw_lock with this inside the same critical section, so no sender can observe a
+// new token paired with the old vip (or the reverse) through lw_ready().
+static void lw_gate_close(void) {
+    atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
+    atomic_store_explicit(&g_lw_seat_confirmed, 0, memory_order_release);
+}
 static void lw_deliver_ldn(uint32_t src_n, uint8_t ldn_msg, const uint8_t *data, size_t len);
 static int lw_join_code(char out[7]);
 // Tell LDN every captured peer left, then (when our own identity ends) that our old vip left
@@ -568,8 +584,9 @@ static int lw_send_data(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, co
     uint32_t token = g_lw_token; int sock = g_relay_sock; int udp = sock >= 0 ? dup(sock) : -1;
     int member = broadcast;
     for (int i = 0; i < LW_MAX_MEMBERS; i++) if (g_lw_member_vip[i] == dst_n) member = 1;
+    int ready = lw_ready();   // read with the token/members: gate changes take this lock too
     pthread_mutex_unlock(&g_lw_lock);
-    if (udp < 0 || !token || !lw_ready() || !member) { if (udp >= 0) close(udp); return -1; }   // unknown unicast vip: drop here, not broadcast by the server
+    if (udp < 0 || !token || !ready || !member) { if (udp >= 0) close(udp); return -1; }   // unknown unicast vip: drop here, not broadcast by the server
     uint8_t pkt[17 + LW_MAX_PAYLOAD];
     lw_put32(pkt, 0x594e414cu); pkt[4] = 0x02;
     lw_put32(pkt + 5, token); lw_put32(pkt + 9, ntohl(dst_n));
@@ -601,16 +618,35 @@ static void lw_deliver_ldn(uint32_t src_n, uint8_t ldn_msg, const uint8_t *data,
     dm_relay_ldn_fn fn = atomic_load_explicit(&g_relay_ldn_handler, memory_order_acquire);
     if (fn) fn(src_n, 11452, dst_port, frame, 12 + len);
 }
-static void lw_on_room(const uint8_t *b, size_t n) {
-    if (n < 24) return;
-    if (b[6] >= LW_MAX_MEMBERS || !lw_get32(b + 11)) return;
-    for (int i = 0; i < 6; i++) if (!((b[i] >= 'A' && b[i] <= 'Z') || (b[i] >= '2' && b[i] <= '9'))) return;
+// Returns 1 only when the ROOM frame was accepted and the seat published. The
+// supervisor must not treat a rejected ROOM as joined (it cleared its hello/resume
+// deadlines and then pinged forever, seatless).
+static int lw_on_room(const uint8_t *b, size_t n) {
+    if (n < 24) return 0;
+    if (b[6] >= LW_MAX_MEMBERS || !lw_get32(b + 11)) return 0;
+    for (int i = 0; i < 6; i++) if (!((b[i] >= 'A' && b[i] <= 'Z') || (b[i] >= '2' && b[i] <= '9'))) return 0;
     uint32_t vip_h = lw_get32(b + 7);
-    if ((vip_h >> 16) != 0x0a0d || vip_h == 0x0a0d0000u || vip_h == 0x0a0dffffu) return;   // vip must be a 10.13.x.x host, not network/broadcast
+    if ((vip_h >> 16) != 0x0a0d || vip_h == 0x0a0d0000u || vip_h == 0x0a0dffffu) return 0;   // vip must be a 10.13.x.x host, not network/broadcast
     char code[7]; memcpy(code, b, 6); code[6] = 0;
     int index = b[6];
     uint32_t vip_n = htonl(vip_h), token = lw_get32(b + 11);
     unsigned count = b[23];
+    // Member list must be exactly the frame's tail: 1..8 entries of 37 bytes, unique
+    // seats and vips, and our own seat (when listed) naming our vip. A count past the
+    // table or past the frame was previously trusted and silently truncated.
+    if (count < 1 || count > LW_MAX_MEMBERS || n != 24 + (size_t)count * 37) return 0;
+    {
+        uint32_t seen_vip[LW_MAX_MEMBERS]; int seen_seat[LW_MAX_MEMBERS] = {0};
+        for (unsigned i = 0; i < count; i++) {
+            const uint8_t *m = b + 24 + (size_t)i * 37;
+            int mi = m[0]; uint32_t mh = lw_get32(m + 1);
+            if (mi >= LW_MAX_MEMBERS || seen_seat[mi]) return 0;
+            if ((mh >> 16) != 0x0a0d || mh == 0x0a0d0000u || mh == 0x0a0dffffu) return 0;
+            if (mi == index && mh != vip_h) return 0;
+            for (unsigned j = 0; j < i; j++) if (seen_vip[j] == mh) return 0;
+            seen_seat[mi] = 1; seen_vip[i] = mh;
+        }
+    }
     uint32_t old_peers[LW_MAX_MEMBERS], old_vip_n = g_relay_vip_n;
     pthread_mutex_lock(&g_lw_lock);
     int resumed = g_lw_token == token && old_vip_n == vip_n && g_lw_index == index;
@@ -632,8 +668,8 @@ static void lw_on_room(const uint8_t *b, size_t n) {
     g_lw_member_vip[index] = vip_n;
     uint32_t new_peers[LW_MAX_MEMBERS];
     memcpy(new_peers, g_lw_member_vip, sizeof new_peers);
+    lw_gate_close();   // inside the lock, with the new token: no new-token/old-vip window
     pthread_mutex_unlock(&g_lw_lock);
-    atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
     // Peers that vanished while we were away (or every peer, if our identity changed under
     // a live LDN session) must leave the LDN group, not linger as ghosts. Notify before
     // publishing the new vip so LDN can tell our old identity from a peer's node.
@@ -647,6 +683,7 @@ static void lw_on_room(const uint8_t *b, size_t n) {
     }
     atomic_store_explicit(&g_relay_bcast_n, htonl(0x0a0dffffu), memory_order_release);
     atomic_store_explicit(&g_relay_vip_n, vip_n, memory_order_release);
+    atomic_store_explicit(&g_lw_seat_confirmed, 1, memory_order_release);   // seat confirmed before REGISTER, so its REGISTERED may open the gate
     lw_udp_send_simple(0x01);   // REGISTER now; supervisor repeats until REGISTERED
     char vip[INET_ADDRSTRLEN]; struct in_addr a = {.s_addr = vip_n};
     atomic_store_explicit(&g_lw_room_dead, 0, memory_order_release);
@@ -655,26 +692,50 @@ static void lw_on_room(const uint8_t *b, size_t n) {
     fprintf(stderr, "lanywhere: %s room %s seat %d vip %s/16 members %u\n",
             resumed ? "resumed" : "joined", code, index,
             inet_ntop(AF_INET, &a, vip, sizeof vip) ? vip : "?", count);
+    return 1;
 }
-static void lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
+// Returns 1 when a ROOM frame was accepted (the supervisor's joined signal), else 0.
+static int lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
     switch (type) {
-    case 0x81: lw_on_room(b, n); break;
-    case 0x82:   // MEMBER_JOINED {u8 index, u32le ip, nick[32]}
+    case 0x81: return lw_on_room(b, n);
+    case 0x82: {   // MEMBER_JOINED {u8 index, u32le ip, nick[32]}
         if (n >= 37 && b[0] < LW_MAX_MEMBERS &&
             (lw_get32(b + 1) >> 16) == 0x0a0d && lw_get32(b + 1) != 0x0a0d0000u && lw_get32(b + 1) != 0x0a0dffffu) {
+            uint32_t vip_n = htonl(lw_get32(b + 1)), replaced_n = 0;
+            int accept = 0;
             pthread_mutex_lock(&g_lw_lock);
-            if (b[0] != g_lw_index) g_lw_member_vip[b[0]] = htonl(lw_get32(b + 1));
+            // Never our own seat, never our own vip at another seat, and never a vip
+            // already seated elsewhere: each would corrupt the roster senders and the
+            // LDN identity checks rely on.
+            if (b[0] != g_lw_index && vip_n != (uint32_t)g_relay_vip_n) {
+                accept = 1;
+                for (int i = 0; i < LW_MAX_MEMBERS; i++)
+                    if (i != b[0] && g_lw_member_vip[i] == vip_n) accept = 0;
+            }
+            if (accept) {
+                replaced_n = g_lw_member_vip[b[0]];
+                g_lw_member_vip[b[0]] = vip_n;
+            }
             pthread_mutex_unlock(&g_lw_lock);
-            fprintf(stderr, "lanywhere: member joined seat %u nick %.32s\n", b[0], b + 5);
+            if (accept) {
+                fprintf(stderr, "lanywhere: member joined seat %u nick %.32s\n", b[0], b + 5);
+                if (replaced_n && replaced_n != vip_n) lw_deliver_ldn(replaced_n, 5, NULL, 0);   // seat changed hands without a LEFT: old node is a ghost
+            }
         }
         break;
+    }
     case 0x83: {   // MEMBER_LEFT {u8 index}: also drop its LDN node on the AP side
         if (n >= 1 && b[0] < LW_MAX_MEMBERS) {
+            uint32_t vip_n = 0;
             pthread_mutex_lock(&g_lw_lock);
-            uint32_t vip_n = g_lw_member_vip[b[0]]; g_lw_member_vip[b[0]] = 0;
+            if (b[0] != g_lw_index) {   // LEFT for our own seat is not ours to act on: clearing it breaks the roster while we still hold the seat
+                vip_n = g_lw_member_vip[b[0]]; g_lw_member_vip[b[0]] = 0;
+            }
             pthread_mutex_unlock(&g_lw_lock);
-            fprintf(stderr, "lanywhere: member left seat %u\n", b[0]);
-            if (vip_n && vip_n != (uint32_t)g_relay_vip_n) lw_deliver_ldn(vip_n, 5, NULL, 0);
+            if (vip_n) {
+                fprintf(stderr, "lanywhere: member left seat %u\n", b[0]);
+                if (vip_n != (uint32_t)g_relay_vip_n) lw_deliver_ldn(vip_n, 5, NULL, 0);
+            }
         }
         break;
     }
@@ -696,6 +757,10 @@ static void lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
         pthread_mutex_lock(&g_lw_lock);
         memcpy(peers, g_lw_member_vip, sizeof peers);
         int had_seat = g_lw_token != 0;
+        // A RESUME refused for anything but cap/rate/update (6/7/8) means the token/seat
+        // is not accepted: keeping it would RESUME-loop forever. Treat it as seat-gone.
+        if (g_lw_hello_resume && code != 6 && code != 7 && code != 8) code = 5;
+        lw_gate_close();   // every ERROR ends this session's gate, even when the seat is retained for RESUME
         if (code == 1 || code == 5) {
             // The room (1) or our seat in it (5) is gone. A host CREATEs a fresh room; a
             // joiner re-JOINs the same code (the host may still be there after a seat loss,
@@ -725,7 +790,6 @@ static void lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
         int identity_ends = code == 1 || code == 5 || !had_seat;
         pthread_mutex_unlock(&g_lw_lock);
         if (identity_ends) {
-            atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
             if (notify) lw_notify_departure(peers, old_vip_n, 1);   // before vip clears: LDN tells self from a peer node by it
             atomic_store_explicit(&g_relay_vip_n, 0, memory_order_release);
         }
@@ -736,10 +800,14 @@ static void lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
     case 0x87: fprintf(stderr, "lanywhere: GROUPS reply (%u open groups) ignored, private-room mode\n", n ? b[0] : 0); break;
     default: fprintf(stderr, "lanywhere: unknown TCP frame 0x%02x len %zu\n", type, n); break;
     }
+    return 0;
 }
 static void lw_on_udp(const uint8_t *pkt, size_t n) {
     if (n < 5 || lw_get32(pkt) != 0x594e414cu) return;
-    if (pkt[4] == 0x81) {   // REGISTERED
+    if (pkt[4] == 0x81) {   // REGISTERED: only for a seat a ROOM frame confirmed on this
+        // connection. A REGISTERED answering a pre-ROOM REGISTER with a retained token
+        // must not open the gate before the seat is confirmed (the vip may be stale).
+        if (!atomic_load_explicit(&g_lw_seat_confirmed, memory_order_acquire)) return;
         if (!atomic_exchange_explicit(&g_lw_registered, 1, memory_order_acq_rel))
             fprintf(stderr, "lanywhere: UDP registered, state=ready (LDN gate open)\n");
         return;
@@ -789,19 +857,28 @@ static int lw_send_hello(void) {   // RESUME if we hold a seat, else CREATE if f
     uint64_t game = gid ? strtoull(gid, NULL, 0) : 0;
     pthread_mutex_lock(&g_lw_lock);
     static int seeded;
-    if (!seeded && !g_lw_force_create && !g_lw_token && !g_lw_code[0]) {   // launcher pre-created room: seed once
+    if (!seeded) {   // launcher pre-created room: seed exactly once, valid or not
+        seeded = 1;
         const char *tok = getenv("DM_LANYWHERE_TOKEN"); char join[7];
-        if (tok && *tok && lw_join_code(join)) {
+        if (tok && *tok && !g_lw_force_create && !g_lw_token && !g_lw_code[0] && lw_join_code(join)) {
             char *end = NULL; unsigned long v = strtoul(tok, &end, 10);
             if (end && !*end && v >= 1 && v <= 0xfffffffful) {
-                g_lw_token = (uint32_t)v; memcpy(g_lw_code, join, 7); seeded = 1; g_lw_was_host = 1;
-                unsetenv("DM_LANYWHERE_TOKEN");
+                g_lw_token = (uint32_t)v;
+                memcpy(g_lw_code, join, 7);
+                g_lw_index = 0;
+                g_lw_was_host = 1;   // the launcher created this room: if the seat is gone, CREATE fresh instead of re-JOINing a dead code forever
+                fprintf(stderr, "lanywhere: launcher room %s, resuming host seat\n", join);
+            } else {
+                // An invalid token must not seed a RESUME/JOIN retry loop or a false
+                // "resuming" log; fall through to the ordinary JOIN/CREATE choice once.
+                fprintf(stderr, "lanywhere: launcher token invalid, ignoring it\n");
             }
-            fprintf(stderr, "lanywhere: launcher room %s, resuming host seat\n", join);
         }
+        if (tok && *tok) unsetenv("DM_LANYWHERE_TOKEN");   // consumed either way, never re-read
     }
     uint32_t token = g_lw_token; char code[7]; memcpy(code, g_lw_code, 7);
     int force_create = g_lw_force_create;
+    g_lw_hello_resume = token && code[0] && !force_create;
     pthread_mutex_unlock(&g_lw_lock);
     if (token && code[0] && !force_create) {
         uint8_t body[10]; lw_put32(body, token); memcpy(body + 4, code, 6);
@@ -825,7 +902,7 @@ static int lw_send_hello(void) {   // RESUME if we hold a seat, else CREATE if f
     fprintf(stderr, "lanywhere: CREATE room as %.32s (share the logged code)\n", nick);
     return lw_tcp_send_frame(0x01, body, sizeof body);
 }
-static int lw_connect_tcp(const struct sockaddr_in *server) {
+static int lw_connect_tcp(const struct sockaddr_in *server, int timeout_ms) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     int one = 1;
@@ -836,7 +913,7 @@ static int lw_connect_tcp(const struct sockaddr_in *server) {
     if (connect(fd, (const struct sockaddr *)server, sizeof *server) < 0 && errno != EINPROGRESS) { close(fd); return -1; }
     struct pollfd p = {.fd = fd, .events = POLLOUT};
     int err = 0; socklen_t elen = sizeof err;
-    if (poll(&p, 1, 5000) <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) || err) { close(fd); return -1; }
+    if (poll(&p, 1, timeout_ms) <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) || err) { close(fd); return -1; }
     return fd;
 }
 // The 60 s seat grace ran out while we could not reconnect: identity ends here, with the
@@ -852,11 +929,108 @@ static void lw_expire_resume(uint64_t *resume_deadline) {
     memset(g_lw_member_vip, 0, sizeof g_lw_member_vip);
     if (g_lw_was_host || !join_intent) { g_lw_force_create = 1; g_lw_code[0] = 0; }
     else { g_lw_force_create = 0; memcpy(g_lw_code, join, 7); }
+    lw_gate_close();
     pthread_mutex_unlock(&g_lw_lock);
-    atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
     fprintf(stderr, "lanywhere: resume window expired, fresh %s next\n", join_intent ? "JOIN" : "CREATE");
     lw_notify_departure(peers, old_vip_n, 1);   // before vip clears, as in the ERROR path
     atomic_store_explicit(&g_relay_vip_n, 0, memory_order_release);
+}
+
+static int lw_has_seat(void) {
+    pthread_mutex_lock(&g_lw_lock);
+    int seat = g_lw_token != 0;
+    pthread_mutex_unlock(&g_lw_lock);
+    return seat;
+}
+// The wait before the next reconnect attempt, for every failure stage (resolve, UDP,
+// TCP, hello, drop): with a seat held, always 2s inside the 55s resume window -- the
+// old code backed resolve/connect failures off to 30s and the seat expired between
+// tries. Without a seat, exponential backoff to 30s as before.
+static unsigned lw_reconnect_wait(unsigned *backoff_ms, uint64_t *resume_deadline) {
+    if (lw_has_seat()) {
+        uint64_t now = net_ms();
+        if (!*resume_deadline) *resume_deadline = now + 55000;
+        if (now >= *resume_deadline) lw_expire_resume(resume_deadline);
+        return 2000;
+    }
+    unsigned wait = *backoff_ms;
+    *backoff_ms = *backoff_ms < 30000 ? *backoff_ms * 2 : 30000;
+    return wait;
+}
+// Bounded name resolution: getaddrinfo has no timeout and a hung resolver stalled the
+// supervisor past the seat grace. A numeric IPv4 server (the default) never resolves;
+// a hostname resolves on a side thread the supervisor waits on for a bounded budget,
+// keeping the one pending request across retries so abandoned lookups cannot pile up.
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cond;
+    int done, gai;
+    struct sockaddr_in addr;
+    char host[256], port[16];
+} lw_resolve_req;
+static void *lw_resolve_thread(void *raw) {
+    lw_resolve_req *req = raw;
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *res = NULL;
+    int gai = getaddrinfo(req->host, req->port, &hints, &res);
+    pthread_mutex_lock(&req->mu);
+    req->gai = gai;
+    if (!gai && res) req->addr = *(struct sockaddr_in *)res->ai_addr;
+    else if (!gai) req->gai = EAI_NONAME;
+    req->done = 1;
+    pthread_cond_broadcast(&req->cond);
+    pthread_mutex_unlock(&req->mu);
+    if (res) freeaddrinfo(res);
+    return NULL;
+}
+static int lw_resolve(const char *host, const char *port, struct sockaddr_in *out,
+                      lw_resolve_req **pending, int budget_ms) {
+    struct in_addr numeric;
+    char *end = NULL;
+    long port_num = strtol(port, &end, 10);
+    if (end && !*end && port_num >= 1 && port_num <= 65535 && inet_pton(AF_INET, host, &numeric) == 1) {
+        memset(out, 0, sizeof *out);
+        out->sin_len = sizeof *out;
+        out->sin_family = AF_INET;
+        out->sin_port = htons((uint16_t)port_num);
+        out->sin_addr = numeric;
+        return 0;
+    }
+    lw_resolve_req *req = *pending;
+    if (!req) {
+        req = calloc(1, sizeof *req);
+        if (!req) return -1;
+        pthread_mutex_init(&req->mu, NULL);
+        pthread_cond_init(&req->cond, NULL);
+        snprintf(req->host, sizeof req->host, "%s", host);
+        snprintf(req->port, sizeof req->port, "%s", port);
+        pthread_t th;
+        if (pthread_create(&th, NULL, lw_resolve_thread, req)) {
+            pthread_mutex_destroy(&req->mu);
+            pthread_cond_destroy(&req->cond);
+            free(req);
+            return -1;
+        }
+        pthread_detach(th);
+        *pending = req;
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct timespec deadline = {.tv_sec = tv.tv_sec + budget_ms / 1000,
+                                .tv_nsec = tv.tv_usec * 1000L + (long)(budget_ms % 1000) * 1000000L};
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&req->mu);
+    while (!req->done) {
+        if (pthread_cond_timedwait(&req->cond, &req->mu, &deadline) == ETIMEDOUT) break;
+    }
+    int done = req->done, gai = req->gai;
+    if (done && !gai) *out = req->addr;
+    pthread_mutex_unlock(&req->mu);
+    if (!done) return -1;   // still resolving: kept in *pending, next retry waits on it again
+    *pending = NULL;
+    pthread_mutex_destroy(&req->mu);
+    pthread_cond_destroy(&req->cond);
+    free(req);
+    return gai ? -1 : 0;
 }
 // Supervisor: owns TCP+UDP sockets, PING/KEEPALIVE timers, reconnect with backoff. RESUME is retried
 // every 2s inside the server's 60s seat grace (protocol guidance: 55s), then a fresh JOIN/CREATE.
@@ -870,50 +1044,55 @@ static void *lw_supervisor_thread(void *unused) {
     if (colon && colon[1]) { *colon = 0; port = colon + 1; }
     unsigned backoff_ms = 1000;
     uint64_t resume_deadline = 0;
+    lw_resolve_req *pending_resolve = NULL;
     for (;;) {
-        struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *res = NULL;
         lw_expire_resume(&resume_deadline);
-        if (getaddrinfo(server_name, port, &hints, &res) || !res) {
-            fprintf(stderr, "lanywhere: cannot resolve %s:%s, retry in %ums\n", server_name, port, backoff_ms);
-            if (res) freeaddrinfo(res);
-            poll(NULL, 0, (int)backoff_ms);
-            backoff_ms = backoff_ms < 30000 ? backoff_ms * 2 : 30000;
+        struct sockaddr_in server;
+        if (lw_resolve(server_name, port, &server, &pending_resolve, lw_has_seat() ? 2000 : 5000)) {
+            unsigned wait = lw_reconnect_wait(&backoff_ms, &resume_deadline);
+            fprintf(stderr, "lanywhere: cannot resolve %s:%s, retry in %ums\n", server_name, port, wait);
+            poll(NULL, 0, (int)wait);
             continue;
         }
-        struct sockaddr_in server = *(struct sockaddr_in *)res->ai_addr;
-        freeaddrinfo(res);
         int udp = socket(AF_INET, SOCK_DGRAM, 0);
         int one = 1;
         if (udp < 0 || fcntl(udp, F_SETFL, O_NONBLOCK) < 0 || fcntl(udp, F_SETFD, FD_CLOEXEC) < 0 ||
             setsockopt(udp, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0 ||
             connect(udp, (struct sockaddr *)&server, sizeof server) < 0) {
-            fprintf(stderr, "lanywhere: UDP socket failed (errno %d), retry in %ums\n", errno, backoff_ms);
+            int udp_err = errno;
             if (udp >= 0) close(udp);
-            poll(NULL, 0, (int)backoff_ms);
-            backoff_ms = backoff_ms < 30000 ? backoff_ms * 2 : 30000;
+            unsigned wait = lw_reconnect_wait(&backoff_ms, &resume_deadline);
+            fprintf(stderr, "lanywhere: UDP socket failed (errno %d), retry in %ums\n", udp_err, wait);
+            poll(NULL, 0, (int)wait);
             continue;
         }
-        int tcp = lw_connect_tcp(&server);
+        int tcp = lw_connect_tcp(&server, lw_has_seat() ? 2000 : 5000);
         if (tcp < 0) {
-            fprintf(stderr, "lanywhere: TCP connect %s:%s failed, retry in %ums\n", server_name, port, backoff_ms);
             close(udp);
-            poll(NULL, 0, (int)backoff_ms);
-            backoff_ms = backoff_ms < 30000 ? backoff_ms * 2 : 30000;
+            unsigned wait = lw_reconnect_wait(&backoff_ms, &resume_deadline);
+            fprintf(stderr, "lanywhere: TCP connect %s:%s failed, retry in %ums\n", server_name, port, wait);
+            poll(NULL, 0, (int)wait);
             continue;
         }
         pthread_mutex_lock(&g_lw_lock);
         g_lw_tcp = tcp; g_relay_sock = udp; g_relay_server = server;
+        lw_gate_close();   // a fresh connection confirms nothing until its ROOM arrives
         pthread_mutex_unlock(&g_lw_lock);
-        atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
         atomic_store_explicit(&g_lw_room_dead, 0, memory_order_release);   // cleared before the hello, so an ERROR reply to it still breaks the loop
         uint64_t hello_deadline = net_ms() + 10000, got_room_at = 0; int got_room = 0;
         if (lw_send_hello()) hello_deadline = net_ms();   // failed hello: reconnect at once
+        else {
+            pthread_mutex_lock(&g_lw_lock);
+            int resume = g_lw_hello_resume;
+            pthread_mutex_unlock(&g_lw_lock);
+            if (resume) hello_deadline = net_ms() + 3000;   // RESUME answers at once or not at all: retry inside the grace, not after 10s
+        }
         uint8_t buf[8192]; size_t have = 0;
         uint64_t last_ping = net_ms(), last_udp = 0;
         int alive = 1;
         while (alive) {
             if (atomic_load_explicit(&g_lw_room_dead, memory_order_acquire)) break;   // ERROR ended the session: reconnect, hello follows the recorded intent
-            if (!got_room && net_ms() > hello_deadline) { fprintf(stderr, "lanywhere: no ROOM within 10s, reconnecting\n"); break; }
+            if (!got_room && net_ms() > hello_deadline) { fprintf(stderr, "lanywhere: no accepted ROOM before the hello deadline, reconnecting\n"); break; }
             struct pollfd pfds[2] = {{.fd = tcp, .events = POLLIN}, {.fd = udp, .events = POLLIN}};
             int r = poll(pfds, 2, 250);
             uint64_t now = net_ms();
@@ -943,9 +1122,13 @@ static void *lw_supervisor_thread(void *unused) {
                         if (flen < 1 || flen > LW_TCP_MAX_FRAME) { alive = 0; break; }
                         if (have - off < 2 + flen) break;
                         uint8_t ftype = buf[off + 2];
-                        lw_on_tcp_frame(ftype, buf + off + 3, flen - 1);
-                        if (ftype == 0x81) { got_room = 1; got_room_at = net_ms(); resume_deadline = 0; }   // ROOM only: ERROR/PONG must not extend RESUME window
+                        int accepted_room = lw_on_tcp_frame(ftype, buf + off + 3, flen - 1);
+                        // Only an accepted ROOM joins: a rejected one leaves the hello
+                        // and resume deadlines running. ERROR ends the session: frames
+                        // after it in this stream are not dispatched at all.
+                        if (ftype == 0x81 && accepted_room) { got_room = 1; got_room_at = net_ms(); resume_deadline = 0; }
                         off += 2 + flen;
+                        if (ftype == 0x85 || atomic_load_explicit(&g_lw_room_dead, memory_order_acquire)) { alive = 0; break; }
                     }
                     memmove(buf, buf + off, have - off); have -= off;
                     if (have == sizeof buf) break;   // unparseable stream
@@ -959,6 +1142,7 @@ static void *lw_supervisor_thread(void *unused) {
             memcpy(peers, g_lw_member_vip, sizeof peers);
             int identity_ends = !g_lw_token;
             if (identity_ends) memset(g_lw_member_vip, 0, sizeof g_lw_member_vip);
+            lw_gate_close();   // gate closes with the connection, seat retained or not
             pthread_mutex_unlock(&g_lw_lock);
             if (identity_ends) lw_notify_departure(peers, old_vip_n, 0);   // ERROR/expiry already sent the self teardown
         }
@@ -968,17 +1152,8 @@ static void *lw_supervisor_thread(void *unused) {
         uint32_t token = g_lw_token;
         pthread_mutex_unlock(&g_lw_lock);
         close(tcp); close(udp);
-        atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
-        uint64_t now = net_ms();
-        unsigned wait_ms;
-        if (token) {   // seat held 60s server-side: RESUME every 2s for 55s, then fresh hello
-            if (!resume_deadline) resume_deadline = now + 55000;
-            if (now < resume_deadline) wait_ms = 2000;
-            else { lw_expire_resume(&resume_deadline); wait_ms = 2000; token = 0; }
-        } else {
-            wait_ms = backoff_ms;
-            backoff_ms = backoff_ms < 30000 ? backoff_ms * 2 : 30000;
-        }
+        unsigned wait_ms = lw_reconnect_wait(&backoff_ms, &resume_deadline);
+        token = lw_has_seat();   // expiry inside the helper may have ended the identity
         int retry_wait = atomic_exchange_explicit(&g_lw_retry_wait_ms, 0, memory_order_acq_rel);
         if (retry_wait > 0 && (unsigned)retry_wait > wait_ms) wait_ms = (unsigned)retry_wait;
         fprintf(stderr, "lanywhere: control connection lost, reconnect in %ums%s\n", wait_ms, token ? " (RESUME)" : "");
@@ -994,7 +1169,7 @@ static int lw_start_internal(void) {
     pthread_t th;
     if (pthread_create(&th, NULL, lw_supervisor_thread, NULL)) { pthread_mutex_lock(&g_lw_lock); g_lw_started = 0; pthread_mutex_unlock(&g_lw_lock); return -1; }
     pthread_detach(th);
-    return 0;
+    return g_relay_vip_n ? 0 : -1;   // supervisor started is not joined: no false success before a ROOM assigns the vip
 }
 
 static int relay_start_internal(void) {   // no mode check (see dm_relay_send_udp note)
@@ -1043,11 +1218,17 @@ static int relay_start_internal(void) {   // no mode check (see dm_relay_send_ud
     pthread_t th;
     int ok = 0, ok2 = 0;
     if (fd >= 0) {
-        recv_arg = malloc(sizeof *recv_arg);
-        keep_arg = malloc(sizeof *keep_arg);
+        // Zeroed args with fd = -1 from the start: a partial allocation failure must
+        // never read garbage ->fd/->buf in the cleanup below (arbitrary close/free),
+        // and the receive buffer is freed exactly once on every path that keeps it.
+        recv_arg = calloc(1, sizeof *recv_arg);
+        keep_arg = calloc(1, sizeof *keep_arg);
         uint8_t *buf = malloc(65536);
+        if (recv_arg) recv_arg->fd = -1;
+        if (keep_arg) keep_arg->fd = -1;
         if (recv_arg && keep_arg && buf) {
             *recv_arg = (relay_thread_arg){.fd = dup(fd), .gen = gen, .buf = buf};
+            buf = NULL;   // owned by recv_arg (and its thread, once started)
             *keep_arg = (relay_thread_arg){.fd = dup(fd), .gen = gen, .vip_n = vip_n, .bcast_n = bcast_n};
             if (recv_arg->fd >= 0 && keep_arg->fd >= 0) {
                 ok = pthread_create(&th, NULL, relay_recv_thread, recv_arg) == 0;
@@ -1063,6 +1244,7 @@ static int relay_start_internal(void) {   // no mode check (see dm_relay_send_ud
             atomic_fetch_add_explicit(&g_relay_thread_gen, 1, memory_order_acq_rel);
             if (recv_arg) { if (recv_arg->fd >= 0) close(recv_arg->fd); free(recv_arg->buf); free(recv_arg); }
             if (keep_arg) { if (keep_arg->fd >= 0) close(keep_arg->fd); free(keep_arg); }
+            free(buf);
             close(fd);
             fd = -1;
             fprintf(stderr, "relay: thread start failed, will retry\n");
@@ -1093,7 +1275,7 @@ int dm_relay_start(void) {
         pthread_mutex_unlock(&g_lw_lock);
         if (wait) for (int i = 0; i < 60 && !g_relay_vip_n; i++) poll(NULL, 0, 50);   // up to 3s, once per 30s: a longer stall froze socket creation at startup
     }
-    return g_relay_vip_n ? 0 : rc;
+    return g_relay_vip_n ? 0 : (rc ? rc : -1);   // started-but-not-joined is not success
 }
 
 // ---------- LAN interface and on-link admission helpers (used when dm_net_lan_isolated() holds) ----------
@@ -1109,10 +1291,55 @@ static int net_lan_name(const char *name) {
     return name && strncmp(name, "pdp", 3) && strncmp(name, "utun", 4) && strncmp(name, "ipsec", 5) &&
         strncmp(name, "awdl", 4) && strncmp(name, "llw", 3);
 }
-static int net_lan_address(const struct ifaddrs *p) {
+// Interface snapshot cache: LAN recv/send hold g_net_lock across admission checks
+// that used to call getifaddrs (a full interface walk) under it, stalling every
+// guest socket call. Lookups now read this snapshot; recv/send refresh it before
+// taking g_net_lock, and a lookup refreshes only when it is over a second old.
+// Lock order: g_net_lock -> g_ifcache_lock (stale lookup only); refresh never
+// takes g_net_lock, so there is no reverse order.
+typedef struct { unsigned index, flags; uint32_t ip, mask; char name[IF_NAMESIZE]; } net_if_ent;
+enum { NET_IFCACHE_MAX = 64 };
+static net_if_ent g_ifcache[NET_IFCACHE_MAX];
+static int g_ifcache_n;
+static uint64_t g_ifcache_at;
+static pthread_mutex_t g_ifcache_lock = PTHREAD_MUTEX_INITIALIZER;
+static void net_ifcache_refresh(void) {
+    uint64_t now = net_ms();
+    pthread_mutex_lock(&g_ifcache_lock);
+    if (g_ifcache_at && now - g_ifcache_at < 250) { pthread_mutex_unlock(&g_ifcache_lock); return; }
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list)) { g_ifcache_at = now ? now : 1; pthread_mutex_unlock(&g_ifcache_lock); return; }
+    int n = 0;
+    for (const struct ifaddrs *p = list; p && n < NET_IFCACHE_MAX; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !p->ifa_name) continue;
+        net_if_ent *e = &g_ifcache[n++];
+        e->index = if_nametoindex(p->ifa_name);
+        e->flags = p->ifa_flags;
+        e->ip = ((const struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr;
+        e->mask = p->ifa_netmask && p->ifa_netmask->sa_family == AF_INET
+            ? ((const struct sockaddr_in *)p->ifa_netmask)->sin_addr.s_addr : 0;
+        snprintf(e->name, sizeof e->name, "%s", p->ifa_name);
+    }
+    freeifaddrs(list);
+    g_ifcache_n = n;
+    g_ifcache_at = now ? now : 1;
+    pthread_mutex_unlock(&g_ifcache_lock);
+}
+static int net_if_snapshot(net_if_ent out[NET_IFCACHE_MAX]) {
+    pthread_mutex_lock(&g_ifcache_lock);
+    int stale = !g_ifcache_at || net_ms() - g_ifcache_at >= 1000;
+    pthread_mutex_unlock(&g_ifcache_lock);
+    if (stale) net_ifcache_refresh();
+    pthread_mutex_lock(&g_ifcache_lock);
+    int n = g_ifcache_n;
+    memcpy(out, g_ifcache, (size_t)n * sizeof *out);
+    pthread_mutex_unlock(&g_ifcache_lock);
+    return n;
+}
+static int net_lan_address(const net_if_ent *e) {
     unsigned need = IFF_UP | IFF_RUNNING | IFF_BROADCAST;
-    return p->ifa_addr && p->ifa_addr->sa_family == AF_INET && (p->ifa_flags & need) == need &&
-        !(p->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) && net_lan_name(p->ifa_name);
+    return (e->flags & need) == need &&
+        !(e->flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) && net_lan_name(e->name);
 }
 // Exact local addresses are used for bind and for revalidating a connected socket's source.
 // Directed broadcasts are recognized from current interfaces, including ones other than nifm's.
@@ -1121,25 +1348,22 @@ static unsigned net_local_interface(uint32_t addr, int directed) {
     if (net_loopback(addr)) return directed ? 0 : net_lo0();
     if (dm_net_relay_enabled())   // virtual interface sentinel 1; real interface addresses are not guest-bindable
         return (!directed && addr == dm_relay_vip()) || (directed && addr == dm_relay_broadcast()) ? 1 : 0;
-    struct ifaddrs *list = NULL;
-    if (getifaddrs(&list)) return 0;
-    unsigned index = 0;
-    for (const struct ifaddrs *p = list; p && !index; p = p->ifa_next) {
+    net_if_ent ifs[NET_IFCACHE_MAX];
+    int nifs = net_if_snapshot(ifs);
+    for (int i = 0; i < nifs; i++) {
+        const net_if_ent *e = &ifs[i];
         // Internet mode may bind the VPN address the game was given; directed broadcasts stay LAN-only.
-        int eligible = net_lan_address(p) || (!directed && dm_net_internet_enabled() && p->ifa_addr &&
-            p->ifa_addr->sa_family == AF_INET && (p->ifa_flags & IFF_UP) && !(p->ifa_flags & IFF_LOOPBACK));
+        int eligible = net_lan_address(e) || (!directed && dm_net_internet_enabled() &&
+            (e->flags & IFF_UP) && !(e->flags & IFF_LOOPBACK));
         if (!eligible) continue;
-        uint32_t ip = ((const struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr;
+        uint32_t ip = e->ip;
         if (directed) {
-            if (!p->ifa_netmask || p->ifa_netmask->sa_family != AF_INET) continue;
-            uint32_t mask = ((const struct sockaddr_in *)p->ifa_netmask)->sin_addr.s_addr;
-            if (!mask || ntohl(~mask) <= 1) continue;
-            ip |= ~mask;
+            if (!e->mask || ntohl(~e->mask) <= 1) continue;
+            ip |= ~e->mask;
         }
-        if (ip == addr) index = if_nametoindex(p->ifa_name);
+        if (ip == addr) return e->index;
     }
-    freeifaddrs(list);
-    return index;
+    return 0;
 }
 static int net_broadcast_addr(uint32_t addr) {
     return addr == INADDR_BROADCAST || net_local_interface(addr, 1);
@@ -1149,25 +1373,22 @@ static int net_broadcast_addr(uint32_t addr) {
 static unsigned net_peer_interface_scan(uint32_t addr) {
     uint32_t host = ntohl(addr);
     if (!addr || addr == INADDR_BROADCAST || (host >> 28) == 0xe) return 0;
-    struct ifaddrs *list = NULL;
-    if (getifaddrs(&list)) return 0;
+    net_if_ent ifs[NET_IFCACHE_MAX];
+    int nifs = net_if_snapshot(ifs);
     unsigned best = 0;
     uint32_t best_mask = 0;
-    int is_self = 0;
-    for (const struct ifaddrs *p = list; p; p = p->ifa_next) {
-        if (!net_lan_address(p)) continue;
-        uint32_t ip = ((const struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr;
-        if (ip == addr) { is_self = 1; break; }
-        if (!p->ifa_netmask || p->ifa_netmask->sa_family != AF_INET) continue;
-        uint32_t mask = ((const struct sockaddr_in *)p->ifa_netmask)->sin_addr.s_addr;
+    for (int i = 0; i < nifs; i++) {
+        const net_if_ent *e = &ifs[i];
+        if (!net_lan_address(e)) continue;
+        if (e->ip == addr) return 0;   // our own address is not a peer
+        uint32_t mask = e->mask;
         uint32_t hmask = ntohl(mask);
         if (!mask || (~hmask) <= 1) continue;
-        if ((addr & mask) != (ip & mask)) continue;
-        if (addr == (ip & mask) || addr == (ip | ~mask)) continue;
-        if (!best || hmask > best_mask) { best = if_nametoindex(p->ifa_name); best_mask = hmask; }
+        if ((addr & mask) != (e->ip & mask)) continue;
+        if (addr == (e->ip & mask) || addr == (e->ip | ~mask)) continue;
+        if (!best || hmask > best_mask) { best = e->index; best_mask = hmask; }
     }
-    freeifaddrs(list);
-    return is_self ? 0 : best;
+    return best;
 }
 // DM_NETWORK=internet: typed DM_LAN_PEERS are the only off-subnet destinations admitted. Parsed once from the
 // environment (the launcher copies its saved field there before launch, as in LAN mode).
@@ -1206,17 +1427,12 @@ static unsigned net_route_interface(uint32_t addr) {
     if (!connect(s, (struct sockaddr *)&to, sizeof to) && !getsockname(s, (struct sockaddr *)&me, &n) &&
         me.sin_family == AF_INET) source = me.sin_addr.s_addr;
     close(s);
-    if (!source) return 0;
-    struct ifaddrs *list = NULL;
-    if (getifaddrs(&list)) return 0;
-    unsigned index = 0;
-    for (const struct ifaddrs *p = list; p && !index; p = p->ifa_next) {
-        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !(p->ifa_flags & IFF_UP)) continue;
-        if (((const struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr == source && source != addr)
-            index = if_nametoindex(p->ifa_name);
-    }
-    freeifaddrs(list);
-    return index;
+    if (!source || source == addr) return 0;
+    net_if_ent ifs[NET_IFCACHE_MAX];
+    int nifs = net_if_snapshot(ifs);
+    for (int i = 0; i < nifs; i++)
+        if ((ifs[i].flags & IFF_UP) && ifs[i].ip == source) return ifs[i].index;
+    return 0;
 }
 // The interface traffic with addr uses in LAN mode: lo0 for loopback, otherwise the registered discovery hook's snapshot (or getifaddrs fallback).
 // 0 when addr is no direct LAN peer (off-subnet, own LAN address, broadcast, multicast).
@@ -1504,6 +1720,23 @@ static int net_connect_lan_locked(int fd, net_slot *s, const struct sockaddr_in 
     }
     return err;
 }
+// Reap a LAN connect left in progress by a blocking-connect timeout (or a non-blocking
+// connect): the kernel handshake continues after the timeout is reported, so the slot
+// must stay NET_NATIVE_PEER/connecting until it resolves -- marking it unconnected let
+// a second connect race the first handshake. Returns 0 when nothing was connecting,
+// else the errno a repeated connect should report (EALREADY/EISCONN/the failure).
+// Caller holds g_net_lock.
+static int net_connect_reap_locked(int fd, net_slot *s) {
+    if (!s->connecting) return 0;
+    struct pollfd p = {.fd = fd, .events = POLLOUT};
+    if (poll(&p, 1, 0) <= 0 || !(p.revents & (POLLOUT | POLLERR | POLLHUP))) return EALREADY;
+    int err = 0; socklen_t n = sizeof err;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &n) < 0) err = errno;
+    if (!err) err = s->connect_error;
+    s->connecting = 0;
+    if (err) { s->connection = NET_UNCONNECTED; s->connect_error = err; return err; }
+    return EISCONN;
+}
 int dm_net_connect(int guest, const void *addr, unsigned len) {
     struct sockaddr_in a; if (net_addr_in(addr, len, &a)) return -1;
     net_ref r; if (net_borrow(guest, &r)) return -1;
@@ -1568,9 +1801,11 @@ int dm_net_connect(int guest, const void *addr, unsigned len) {
     unsigned local_scope = net_local_interface(bound_addr, 0);
     s = net_lock_slot(&r);
     if (!s) { close(r.fd); return -1; }
+    int reap = net_connect_reap_locked(r.fd, s);
+    if (reap) { pthread_mutex_unlock(&g_net_lock); close(r.fd); return net_error(net_errno(reap)); }
     int err = net_connect_lan_locked(r.fd, s, &a, index, broadcast, local_scope);
     int wait = err == EINPROGRESS && r.type == 1 && !r.nonblock;
-    if (wait) { s->connecting = 1; s->connect_error = 0; }
+    if (err == EINPROGRESS && r.type == 1) { s->connecting = 1; s->connect_error = 0; }
     pthread_mutex_unlock(&g_net_lock);
     int wait_err = 0;
     if (wait) {
@@ -1586,14 +1821,17 @@ int dm_net_connect(int guest, const void *addr, unsigned len) {
                 n = sizeof a;
                 if (!err && getpeername(r.fd, (struct sockaddr *)&a, &n) < 0) err = errno;
             }
-            s->connecting = 0;
+            // Timeout (wait_err): the handshake is still running in the kernel, so
+            // connecting/connection stay as they are for net_connect_reap_locked.
+            // A definite failure (err) ends the attempt; a scope change after a
+            // successful handshake keeps NET_NATIVE_PEER (the socket IS connected,
+            // admission checks will refuse its traffic), never a false unconnected.
+            if (!wait_err) {
+                s->connecting = 0;
+                if (err) s->connection = NET_UNCONNECTED;
+            }
             pthread_mutex_unlock(&g_net_lock);
             if (!wait_err && !err && (!scope || net_peer_interface(conn_addr) != scope)) err = ENETUNREACH;
-            if (wait_err || err) {
-                dm_host_mutex_lock(&g_net_lock);
-                if (g_net[r.slot].used && g_net[r.slot].generation == r.generation) g_net[r.slot].connection = NET_UNCONNECTED;
-                pthread_mutex_unlock(&g_net_lock);
-            }
         } else { close(r.fd); return -1; }
     }
     close(r.fd);
@@ -1809,13 +2047,15 @@ long dm_net_recv(int guest, void *buf, unsigned long len, int flags, void *addr,
                 s->rx_head = node->next;
                 if (!s->rx_head) s->rx_tail = NULL;
                 s->rx_count--;
-                int drain = !s->rx_count && s->native >= 0 ? dup(s->native) : -1;
+                // Drain the wakeup byte under the lock, atomically with the queue
+                // becoming empty (see relay_deliver_guest): a packet enqueued after
+                // this unlock sends a fresh byte that no drain can eat.
+                if (!s->rx_count && s->native >= 0) { char b[64]; while (recv(s->native, b, sizeof b, MSG_DONTWAIT) > 0) {} }
                 pthread_mutex_unlock(&g_net_lock);
                 size_t got = node->len < len ? node->len : len;   // copy/free off the socket-table lock
                 if (got) memcpy(buf, node->data, got);
                 a.sin_addr.s_addr = node->src_n; a.sin_port = htons(node->src_port);
                 free(node);
-                if (drain >= 0) { char b[64]; while (recv(drain, b, sizeof b, MSG_DONTWAIT) > 0) {} close(drain); }
                 close(r.fd);
                 if (addr) net_addr_out(addr, addrlen, &a);
                 return (long)got;
@@ -1864,6 +2104,7 @@ long dm_net_recv(int guest, void *buf, unsigned long len, int flags, void *addr,
     for (;;) {
         char *out = buf ? (char *)buf + total : NULL;
         dm_guest_write_prepare(out, len - total);
+        net_ifcache_refresh();   // admission lookups under g_net_lock read the snapshot, never getifaddrs
         net_slot *s = net_lock_slot(&r);
         if (!s) break;
         int err = 0;
@@ -2016,6 +2257,7 @@ long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const
     long result = -1;
     for (;;) {
         if (want && !fetched) { npeers = net_fanout_peers(peers, DM_NET_LAN_PEER_CAP); fetched = 1; }
+        net_ifcache_refresh();   // as in dm_net_recv: no getifaddrs under g_net_lock
         net_slot *s = net_lock_slot(&r);
         if (!s) break;
         if (!addr && s->connection == NET_BROADCAST_PEER && !fetched) {
@@ -2111,7 +2353,22 @@ int dm_net_sockopt(int guest, int level, int option, void *value, unsigned *len,
         close(r.fd); return live ? 0 : net_error(9);
     }
     if (r.relay) {   // virtual socket: shadow the options guests read back, refuse the rest like LAN mode
-        if (level == 0xffff && option == 128) { close(r.fd); return 0; }   // SO_LINGER: no TCP close to linger over
+        if (level == 0xffff && option == 128) {   // SO_LINGER: shadowed, so a get never leaves the guest's struct uninitialized
+            if (*len < 8 || (set && *len != 8)) { close(r.fd); return net_error(22); }
+            if (!set) dm_guest_write_prepare(value, 8);
+            net_slot *ls = net_lock_slot(&r);
+            if (!ls) { close(r.fd); return -1; }
+            if (set) {
+                int v[2]; memcpy(v, value, sizeof v);
+                ls->linger_on = !!v[0]; ls->linger_secs = v[1];
+            } else {
+                int v[2] = {ls->linger_on, ls->linger_secs};
+                memcpy(value, v, sizeof v);
+                *len = sizeof v;
+            }
+            pthread_mutex_unlock(&g_net_lock);
+            close(r.fd); return 0;
+        }
         if (*len < 4 || (set && *len != 4)) { close(r.fd); return net_error(22); }
         int v = 0;
         if (set) memcpy(&v, value, 4); else dm_guest_write_prepare(value, 4);
@@ -2182,7 +2439,8 @@ int dm_net_sockopt(int guest, int level, int option, void *value, unsigned *len,
             *len = n;
             if (level == 0xffff && option == 0x1007 && n == 4) {
                 int e; memcpy(&e, value, 4);
-                if (s->connecting && e) s->connect_error = e;
+                if (s->connecting && e) { s->connect_error = e; s->connecting = 0; s->connection = NET_UNCONNECTED; }
+                else if (s->connecting) (void)net_connect_reap_locked(r.fd, s);   // writable with no error: handshake done
                 e = net_errno(e); memcpy(value, &e, 4);   // SO_ERROR is an errno too
             }
             if (level == 0xffff && option == 0x1008 && n == 4) { int t; memcpy(&t, value, 4); t = t == SOCK_STREAM ? 1 : t == SOCK_DGRAM ? 2 : t; memcpy(value, &t, 4); }
@@ -2348,16 +2606,19 @@ static uint32_t net_route_source(void) {
 // its Wi-Fi, the first listed can be the other one, and a game offers the address nifm gives to other players for a direct link (Pia). The first eligible one when none
 // carries the route (no route, or it leaves by an interface that is not eligible, such as a VPN tunnel)
 static int net_ip_scan(uint32_t *address, uint32_t *mask) {
-    struct ifaddrs *list = NULL; if (getifaddrs(&list)) return -1;
+    net_ifcache_refresh();
+    net_if_ent ifs[NET_IFCACHE_MAX];
+    int nifs = net_if_snapshot(ifs);
+    if (!nifs) return -1;
     uint32_t source = net_route_source(); int found = -1;
-    for (int pass = source ? 0 : 1; pass < 2 && found; pass++) for (struct ifaddrs *p = list; p; p = p->ifa_next) {
-        if (!net_lan_address(p)) continue;
-        if (!pass && ((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr != source) continue;
-        *address = ((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr;
-        *mask = p->ifa_netmask && p->ifa_netmask->sa_family == AF_INET ? ((struct sockaddr_in *)p->ifa_netmask)->sin_addr.s_addr : 0;
+    for (int pass = source ? 0 : 1; pass < 2 && found; pass++) for (int i = 0; i < nifs; i++) {
+        if (!net_lan_address(&ifs[i])) continue;
+        if (!pass && ifs[i].ip != source) continue;
+        *address = ifs[i].ip;
+        *mask = ifs[i].mask;
         found = 0; break;
     }
-    freeifaddrs(list); return found;
+    return found;
 }
 int dm_net_ipconfig(uint32_t *address, uint32_t *mask) {
     if (address) *address = 0;

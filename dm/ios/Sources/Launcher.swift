@@ -53,64 +53,180 @@ private struct LauncherTheme {
     }
 }
 
-/// Animated GIF launcher background (Sword): frames decoded once with
-/// ImageIO from the embedded GIF (LauncherGIFData.swift) and played by a
-/// UIImageView at the GIF's own frame timing, looping forever. Aspect-fill
+/// Animated GIF launcher background (Sword): frames decoded one at a time
+/// with ImageIO from the embedded GIF (LauncherGIFData.swift), off the main
+/// thread, and played at the GIF's own frame timing, looping forever. Only
+/// the frame on screen (plus the next, while it decodes) is ever held: the
+/// old all-frames UIImage kept ~87 MB of decoded frames in a static for the
+/// whole session, gameplay included. The view releases its source when it
+/// leaves the window / is dismantled, so Play frees everything. Aspect-fill
 /// covers every screen aspect (the 16:9 art crops at the sides in portrait,
 /// never stretches). Animation toggle off / Reduce Motion shows frame one.
+private final class LauncherGIFView: UIImageView {
+    private var source: CGImageSource?
+    private var delays: [TimeInterval] = []
+    private var index = 0
+    private var link: CADisplayLink?
+    private var nextAt: CFTimeInterval = 0
+    private var generation = 0   // bumped on release/stop: stale decodes are dropped
+    private var decoding = false
+    private var loading = false
+    var wantsAnimated = true {
+        didSet { if wantsAnimated != oldValue { refresh() } }
+    }
+    private let decodeQueue = DispatchQueue(label: "launcher.gif.decode", qos: .userInitiated)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        contentMode = .scaleAspectFill
+        clipsToBounds = true
+        isUserInteractionEnabled = false
+        accessibilityElementsHidden = true
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { release() }
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { refresh() }
+    }
+
+    /// Drop the decoded frame, the image source and the display link.
+    /// Called on dismantle and on leaving the window (Play dismisses the
+    /// launcher), so nothing GIF-sized is retained through gameplay.
+    func release() {
+        generation += 1
+        link?.invalidate()
+        link = nil
+        source = nil
+        delays = []
+        image = nil
+        decoding = false
+        loading = false
+    }
+
+    func refresh() {
+        if source == nil { load() }
+        if wantsAnimated, window != nil, delays.count > 1 {
+            if link == nil {
+                let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
+                l.add(to: .main, forMode: .common)
+                link = l
+                nextAt = 0
+            }
+        } else {
+            link?.invalidate()
+            link = nil
+            if !wantsAnimated, index != 0 { index = 0; showFrame(0) }
+        }
+    }
+
+    private func load() {
+        guard !loading else { return }
+        loading = true
+        generation += 1
+        let gen = generation
+        decodeQueue.async { [weak self] in
+            guard let data = LauncherGIFData.data,
+                  let src = CGImageSourceCreateWithData(data as CFData, nil) else { return }
+            let count = CGImageSourceGetCount(src)
+            guard count > 0 else { return }
+            var delays: [TimeInterval] = []
+            delays.reserveCapacity(count)
+            for i in 0..<count {
+                var delay = 0.1
+                if let props = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any],
+                   let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any],
+                   let d = gif[kCGImagePropertyGIFDelayTime] as? Double, d > 0 {
+                    delay = d
+                }
+                delays.append(delay)
+            }
+            let first = Self.decode(src, 0)
+            DispatchQueue.main.async {
+                guard let self, self.generation == gen, self.source == nil else { return }
+                self.loading = false
+                self.source = src
+                self.delays = delays
+                self.index = 0
+                if let first { self.image = first }
+                self.refresh()
+            }
+        }
+    }
+
+    /// Decode one frame, downsampled to at most 960px on the long side
+    /// (the art is 720x405, so this never upscales; it only bounds a
+    /// larger future GIF). Runs on decodeQueue, never the main thread.
+    private static func decode(_ source: CGImageSource, _ i: Int) -> UIImage? {
+        // Native-size frames decode exactly as before; only a larger
+        // future GIF goes through the thumbnail downsampler.
+        var longSide = 0
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any] {
+            let w = props[kCGImagePropertyPixelWidth] as? Int ?? 0
+            let h = props[kCGImagePropertyPixelHeight] as? Int ?? 0
+            longSide = max(w, h)
+        }
+        if longSide > 960 {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 960,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(source, i, options as CFDictionary) else { return nil }
+            return UIImage(cgImage: cg)
+        }
+        let options: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+        guard let cg = CGImageSourceCreateImageAtIndex(source, i, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    private func showFrame(_ i: Int) {
+        guard let source, !decoding else { return }
+        decoding = true
+        let gen = generation
+        decodeQueue.async { [weak self] in
+            let frame = Self.decode(source, i)
+            DispatchQueue.main.async {
+                guard let self, self.generation == gen else { return }
+                self.decoding = false
+                if let frame { self.image = frame }
+            }
+        }
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        guard wantsAnimated, delays.count > 1 else { return }
+        if nextAt == 0 { nextAt = link.timestamp + delays[index]; return }
+        guard link.timestamp >= nextAt, !decoding else { return }
+        index = (index + 1) % delays.count
+        // Advance from the schedule, not from now, so a slow decode does
+        // not stretch every later frame; resync if badly behind.
+        nextAt += delays[index]
+        if nextAt < link.timestamp { nextAt = link.timestamp + delays[index] }
+        showFrame(index)
+    }
+}
+
 private struct LauncherGIFBackground: UIViewRepresentable {
     let animated: Bool
 
-    private static let image: UIImage? = {
-        guard let data = LauncherGIFData.data,
-              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        let count = CGImageSourceGetCount(source)
-        guard count > 0 else { return nil }
-        var frames: [UIImage] = []
-        var total: TimeInterval = 0
-        for i in 0..<count {
-            guard let cg = CGImageSourceCreateImageAtIndex(source, i, nil) else { continue }
-            frames.append(UIImage(cgImage: cg))
-            var delay = 0.1
-            if let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any],
-               let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any],
-               let d = gif[kCGImagePropertyGIFDelayTime] as? Double, d > 0 {
-                delay = d
-            }
-            total += delay
-        }
-        guard frames.count > 1 else { return frames.first }
-        return UIImage.animatedImage(with: frames, duration: total)
-    }()
-
-    func makeUIView(context: Context) -> UIImageView {
-        // animationImages (not just an animated `image`): stopAnimating /
-        // startAnimating only cycle animationImages, so toggling the
-        // animation off and back on restarts instead of freezing on
-        // frame one. `image` is the still shown while stopped.
-        let view = UIImageView(image: Self.image?.images?.first ?? Self.image)
-        view.animationImages = Self.image?.images
-        view.animationDuration = Self.image?.duration ?? 0
-        view.animationRepeatCount = 0
-        view.contentMode = .scaleAspectFill
-        view.clipsToBounds = true
-        view.isUserInteractionEnabled = false
-        view.accessibilityElementsHidden = true
+    func makeUIView(context: Context) -> LauncherGIFView {
+        let view = LauncherGIFView(frame: .zero)
+        view.wantsAnimated = animated
         return view
     }
 
-    func updateUIView(_ view: UIImageView, context: Context) {
-        if view.animationImages == nil, let frames = Self.image?.images {
-            view.animationImages = frames
-            view.animationDuration = Self.image?.duration ?? 0
-            view.animationRepeatCount = 0
-            view.image = frames.first
-        }
-        if animated {
-            if !view.isAnimating { view.startAnimating() }
-        } else {
-            view.stopAnimating()
-        }
+    func updateUIView(_ view: LauncherGIFView, context: Context) {
+        view.wantsAnimated = animated
+        view.refresh()
+    }
+
+    static func dismantleUIView(_ view: LauncherGIFView, coordinator: ()) {
+        view.release()
     }
 }
 
@@ -198,13 +314,20 @@ private struct SwordHUDRow: View {
     static var isSword: Bool {
         ((info("DMGameTitleID") as? String) ?? "").uppercased() == "0100ABF008968000"
     }
+    /// DM_SAVED_CHOICES=0 ignores saved choices (and keeps them), as
+    /// LauncherModel does for launcher.json rows: start from the classic
+    /// default and do not overwrite the saved pick on Play.
+    static var ignoreSaved: Bool {
+        getenv("DM_SAVED_CHOICES").map { String(cString: $0) } == "0"
+    }
     static var saved: String {
         if let env = getenv("DM_HUD") { return String(cString: env) == "sword" ? "sword" : "classic" }
+        if ignoreSaved { return "classic" }
         return UserDefaults.standard.string(forKey: "launcher.DM_HUD") == "sword" ? "sword" : "classic"
     }
     static func apply(choice: String, fixedByEnv: Bool) {
         guard isSword, !fixedByEnv else { return }
-        UserDefaults.standard.set(choice, forKey: "launcher.DM_HUD")
+        if !ignoreSaved { UserDefaults.standard.set(choice, forKey: "launcher.DM_HUD") }
         setenv("DM_HUD", choice, 1)
         fputs("launcher: DM_HUD=\(choice)\n", stderr)
     }
@@ -268,10 +391,19 @@ private struct RoomCodeRow: View {
     /// relay keeps the seat ~60s; 50 leaves margin for Play/startup, and
     /// every label/alert uses this one value so they cannot disagree.
     static let hostWindow: TimeInterval = 50
+    /// Room codes are 6 ASCII letters A-Z only. Character.isLetter also
+    /// admits non-ASCII letters (é, ß, CJK…), which the relay never
+    /// issues and the backend would reject or mangle; digits likewise.
+    static func cleanCode(_ raw: String) -> String {
+        // Filter before uppercasing: "ß".uppercased() is "SS", which
+        // would smuggle a non-ASCII letter in as two ASCII ones.
+        String(raw.filter { ($0 >= "A" && $0 <= "Z") || ($0 >= "a" && $0 <= "z") }
+            .uppercased().prefix(6))
+    }
     static var savedEnabled: Bool { UserDefaults.standard.bool(forKey: "launcher.DM_LANYWHERE") }
     static var savedCode: String {
-        if let env = getenv("DM_ROOM") { return String(cString: env).uppercased() }
-        return UserDefaults.standard.string(forKey: "launcher.DM_ROOM") ?? ""
+        if let env = getenv("DM_ROOM") { return cleanCode(String(cString: env)) }
+        return cleanCode(UserDefaults.standard.string(forKey: "launcher.DM_ROOM") ?? "")
     }
     static var savedMode: String {
         if getenv("DM_ROOM") != nil { return "join" }
@@ -282,7 +414,7 @@ private struct RoomCodeRow: View {
         guard !fixedByEnv else { return }
         UserDefaults.standard.set(enabled, forKey: "launcher.DM_LANYWHERE")
         UserDefaults.standard.set(mode == "join" ? "join" : "host", forKey: "launcher.DM_ROOM_MODE")
-        let clean = code.uppercased().filter { $0.isLetter || $0.isNumber }
+        let clean = cleanCode(code)
         UserDefaults.standard.set(clean, forKey: "launcher.DM_ROOM")
         guard enabled else { unsetenv("DM_ROOM"); unsetenv("DM_LANYWHERE_TOKEN"); return }
         // An incomplete join code or an ungenerated/expired host code must
@@ -310,7 +442,7 @@ private struct RoomCodeRow: View {
     /// the same seat (60s grace) when Play is pressed within hostWindow.
     static func freshHostRoom() -> (code: String, token: UInt32)? {
         let d = UserDefaults.standard
-        guard let code = d.string(forKey: "launcher.DM_HOST_CODE"), code.count == 6 else { return nil }
+        guard let code = d.string(forKey: "launcher.DM_HOST_CODE"), code.count == 6, cleanCode(code) == code else { return nil }
         let token = UInt32(exactly: d.integer(forKey: "launcher.DM_HOST_TOKEN")) ?? 0
         let at = d.double(forKey: "launcher.DM_HOST_AT")
         guard token != 0, at > 0, Date().timeIntervalSince1970 - at < hostWindow else { return nil }
@@ -320,40 +452,95 @@ private struct RoomCodeRow: View {
         DispatchQueue.global(qos: .userInitiated).async {
             var result: String? = nil
             defer { DispatchQueue.main.async { completion(result) } }
-            let server = getenv("DM_LANYWHERE_SERVER").map { String(cString: $0) } ?? "129.38.114.182:11460"
-            let parts = server.split(separator: ":"); guard parts.count == 2, let port = UInt16(parts[1]) else { return }
-            let fd = socket(AF_INET, SOCK_STREAM, 0); guard fd >= 0 else { return }
-            defer { close(fd) }
-            var tv = timeval(tv_sec: 5, tv_usec: 0)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            var addr = sockaddr_in(); addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian
-            guard inet_pton(AF_INET, String(parts[0]), &addr.sin_addr) == 1 else { return }
-            _ = fcntl(fd, F_SETFL, O_NONBLOCK)
-            let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-            if ok != 0 {
-                guard errno == EINPROGRESS else { return }
-                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                guard poll(&pfd, 1, 5000) > 0 else { return }
-                var err: Int32 = 0; var elen = socklen_t(MemoryLayout<Int32>.size)
-                guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0, err == 0 else { return }
+            // One overall deadline for connect+send+ROOM: per-call 5s
+            // timeouts alone let a trickling relay hold "Creating…" (and
+            // a late success re-enable the room) for far longer.
+            // getaddrinfo itself cannot be interrupted; the deadline is
+            // re-checked as soon as it returns.
+            let deadline = Date().addingTimeInterval(10)
+            func remainingMs() -> Int32 {
+                let ms = deadline.timeIntervalSinceNow * 1000
+                return ms > 0 ? Int32(min(ms, 10_000)) : 0
             }
-            _ = fcntl(fd, F_SETFL, 0)
+            let server = getenv("DM_LANYWHERE_SERVER").map { String(cString: $0) } ?? "129.38.114.182:11460"
+            // Same host:port split as the backend (hle_net_backend.c:
+            // last colon, port defaults to 11460), plus [IPv6]:port.
+            // getaddrinfo below accepts hostnames and IPv6, not only
+            // dotted IPv4.
+            var host = server.trimmingCharacters(in: .whitespaces)
+            var service = "11460"
+            if host.hasPrefix("["), let closeBracket = host.firstIndex(of: "]") {
+                let rest = host[host.index(after: closeBracket)...]
+                if rest.hasPrefix(":"), rest.count > 1 { service = String(rest.dropFirst()) }
+                else if !rest.isEmpty { return }
+                host = String(host[host.index(after: host.startIndex)..<closeBracket])
+            } else if let colon = host.lastIndex(of: ":"), host.index(after: colon) < host.endIndex {
+                service = String(host[host.index(after: colon)...])
+                host = String(host[..<colon])
+            }
+            guard !host.isEmpty, UInt16(service) != nil else { return }
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_STREAM
+            hints.ai_protocol = IPPROTO_TCP
+            var res: UnsafeMutablePointer<addrinfo>? = nil
+            guard getaddrinfo(host, service, &hints, &res) == 0, let first = res else { return }
+            defer { freeaddrinfo(first) }
+            var fd: Int32 = -1
+            var cur: UnsafeMutablePointer<addrinfo>? = first
+            while let ai = cur, fd < 0 {
+                cur = ai.pointee.ai_next
+                guard remainingMs() > 0 else { return }
+                let s = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
+                guard s >= 0 else { continue }
+                // A relay RST must surface as a send/recv error, not
+                // SIGPIPE killing the app (the backend sets this too).
+                var one: Int32 = 1
+                setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                let secs = max(1, remainingMs() / 1000)
+                var tv = timeval(tv_sec: Int(min(secs, 5)), tv_usec: 0)
+                setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                _ = fcntl(s, F_SETFL, O_NONBLOCK)
+                if connect(s, ai.pointee.ai_addr, ai.pointee.ai_addrlen) != 0 {
+                    guard errno == EINPROGRESS else { close(s); continue }
+                    var pfd = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
+                    guard poll(&pfd, 1, remainingMs()) > 0 else { close(s); continue }
+                    var err: Int32 = 0; var elen = socklen_t(MemoryLayout<Int32>.size)
+                    guard getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) == 0, err == 0 else { close(s); continue }
+                }
+                _ = fcntl(s, F_SETFL, 0)
+                fd = s
+            }
+            guard fd >= 0 else { return }
+            defer { close(fd) }
             // CREATE frame: u16le len | 0x01 | u64le game=0 | nick[32] | feat=1
             var frame: [UInt8] = [42, 0, 0x01] + [UInt8](repeating: 0, count: 8)
             var nick = [UInt8](repeating: 0, count: 32)
             for (i, b) in "Banana".utf8.enumerated() { nick[i] = b }
             frame += nick + [1]
-            guard frame.withUnsafeBufferPointer({ send(fd, $0.baseAddress, frame.count, 0) }) == frame.count else { return }
+            var sent = 0
+            while sent < frame.count {
+                guard remainingMs() > 0 else { return }
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                guard poll(&pfd, 1, remainingMs()) > 0 else { return }
+                let n = frame.withUnsafeBufferPointer { send(fd, $0.baseAddress! + sent, frame.count - sent, 0) }
+                guard n > 0 else { return }
+                sent += n
+            }
             var buf = [UInt8](repeating: 0, count: 4096); var got = 0
             while got < 27 {
+                guard remainingMs() > 0 else { return }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                guard poll(&pfd, 1, remainingMs()) > 0 else { return }
                 let n = recv(fd, &buf[got], buf.count - got, 0); guard n > 0 else { return }; got += n
                 if got >= 3, buf[2] != 0x81 { return }   // not ROOM (ERROR etc.)
+                if got >= 2, Int(buf[0]) | Int(buf[1]) << 8 < 25 { return }   // ROOM frame too short
             }
             // ROOM body at buf[3...]: code[6], index, ip u32le, token u32le
             let code = String(bytes: buf[3..<9], encoding: .ascii) ?? ""
             let token = UInt32(buf[14]) | UInt32(buf[15]) << 8 | UInt32(buf[16]) << 16 | UInt32(buf[17]) << 24
-            guard code.count == 6, token != 0 else { return }
+            guard code.count == 6, cleanCode(code) == code, token != 0 else { return }
             let d = UserDefaults.standard
             d.set(code, forKey: "launcher.DM_HOST_CODE"); d.set(Int(token), forKey: "launcher.DM_HOST_TOKEN")
             d.set(Date().timeIntervalSince1970, forKey: "launcher.DM_HOST_AT")
@@ -374,7 +561,7 @@ private struct RoomCodeRow: View {
             if hostExpired { return "Code expired — generate a new one" }
             return createFailed ? "Could not create room — try again" : "Generate a code and share it"
         }
-        let entered = code.uppercased().filter { $0.isLetter || $0.isNumber }.count
+        let entered = RoomCodeRow.cleanCode(code).count
         if entered == 6 { return "Ready — press Play" }
         return entered == 0 ? "Enter the host's 6-letter code" : "Enter all 6 characters (\(entered)/6)"
     }
@@ -440,8 +627,16 @@ private struct RoomCodeRow: View {
                 if mode == "host" {
                     Button {
                         creating = true; createFailed = false; hostExpired = false
+                        let wasEnabled = enabled
                         RoomCodeRow.createHostRoom { code in
-                            creating = false; hostCode = code; createFailed = code == nil; hostExpired = false
+                            creating = false
+                            // Late completion must not undo the player:
+                            // if they switched to Join, or turned the room
+                            // off while creating, keep their choice (the
+                            // code stays in defaults, fresh for hostWindow,
+                            // if they switch back in time).
+                            guard mode == "host", !(wasEnabled && !enabled) else { return }
+                            hostCode = code; createFailed = code == nil; hostExpired = false
                             if code != nil { enabled = true }
                         }
                     } label: {
@@ -474,7 +669,7 @@ private struct RoomCodeRow: View {
                         .disabled(fixedByEnv || !enabled)
                         .opacity(enabled ? 1 : 0.45)
                         .onChange(of: code) { _, v in
-                            let clean = String(v.uppercased().filter { $0.isLetter || $0.isNumber }.prefix(6))
+                            let clean = RoomCodeRow.cleanCode(v)
                             if clean != v { code = clean }
                         }
                 }
@@ -619,8 +814,15 @@ private struct LauncherView: View {
             Button("Cancel", role: .cancel) {}
         } message: { r in Text(r.missingMessage(here: "iPhone")) }
         .task {
+            // The readout lives on Settings (not Advanced, not Play):
+            // updating @State every 2s anywhere else re-rendered the
+            // whole launcher for a number nobody could see. Refresh
+            // only while it is on screen, and only on a visible change.
             while !Task.isCancelled {
-                memory = os_proc_available_memory()
+                if tab == "settings", !inAdvanced {
+                    let now = os_proc_available_memory()
+                    if now > memory + (1 << 20) || memory > now + (1 << 20) { memory = now }
+                }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -1079,10 +1281,16 @@ private struct LauncherView: View {
         asking = nil
         let roomFixed = m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK")
         if roomEnabled && !roomFixed {
-            if roomMode == "join" && roomCode.uppercased().filter({ $0.isLetter || $0.isNumber }).count != 6 {
+            // Clear checking on the way out: "Play Without It" reaches
+            // here with a cloud check still in flight, and its late
+            // completion is dropped by the check counter — without this
+            // PLAY stayed wedged in CHECKING for the session.
+            if roomMode == "join" && RoomCodeRow.cleanCode(roomCode).count != 6 {
+                checking = false; check += 1
                 roomAlert = "Enter the host's 6-letter code, or turn Online Room off."; return
             }
             if roomMode == "host" && RoomCodeRow.freshHostRoom() == nil {
+                checking = false; check += 1
                 roomAlert = "Generate a code first, then press Play within \(Int(RoomCodeRow.hostWindow)) seconds — or turn Online Room off."; return
             }
         }

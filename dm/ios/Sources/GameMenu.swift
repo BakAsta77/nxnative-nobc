@@ -126,7 +126,18 @@ private func cheatsMenu() -> UIMenu {
             let index = Int32(i)
             let action = UIAction(title: name, state: on ? .on : .off) { _ in
                 dm_cheat_toggle(index)
-                SwordCheats.noteEngineToggle(name: name, on: dm_cheat_on_at(index) != 0)
+                // Mirror every plain row, not only the tapped one: in
+                // safe mode turning a cheat on also restores all saved
+                // toggles in the engine (and a pair's other half flips),
+                // and mirroring only this row left the launcher's saved
+                // state disagreeing with the engine, so the next Play
+                // rewrote <build>.enabled and undid the restore.
+                for j in 0..<max(0, Int(dm_cheats_ncheats())) {
+                    if dm_cheat_flags_at(Int32(j)) & (16 | 2 | 4) != 0 { continue }
+                    if dm_cheat_kind_at(Int32(j)) != 0 { continue }
+                    SwordCheats.noteEngineToggle(name: String(cString: dm_cheat_name_at(Int32(j))),
+                                                 on: dm_cheat_on_at(Int32(j)) != 0)
+                }
             }
             action.subtitle = subtitle
             cheatRows.append(action)

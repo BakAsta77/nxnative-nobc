@@ -351,7 +351,18 @@ struct SettingLine: View, Equatable {
             case .slider(let current, let bounds, let step, let label):
                 let binding = Binding<Double>(
                     get: { current },
-                    set: { set(String(format: "%.2f", bounds.lowerBound + (($0 - bounds.lowerBound) / step).rounded() * step)) }
+                    set: {
+                        // Snap to step, clamped to bounds (a step that
+                        // does not divide the range overshoots the top),
+                        // and format with a POSIX locale: the stored
+                        // value must use "." even where the player's
+                        // locale writes decimals with a comma.
+                        let snapped = step > 0 && step.isFinite
+                            ? bounds.lowerBound + (($0 - bounds.lowerBound) / step).rounded() * step
+                            : $0
+                        let clamped = min(bounds.upperBound, max(bounds.lowerBound, snapped))
+                        set(String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), clamped))
+                    }
                 )
                 HStack(spacing: 10) {
                     Slider(value: binding, in: bounds) { held = $0 ? differs : nil }

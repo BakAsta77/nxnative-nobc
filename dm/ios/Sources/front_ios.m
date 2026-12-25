@@ -11,7 +11,11 @@
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
 #include <errno.h>
+#include <math.h>        // isfinite (picture_number)
 #include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
+#include <stdio.h>       // snprintf
+#include <stdlib.h>      // getenv / setenv / atoi / strtod
+#include <string.h>      // strcmp / strlen
 #include <unistd.h>
 #include "front.h"
 #include "session_events.h"
@@ -214,6 +218,7 @@ static void launcher_done(void) { [g_root startGame]; }
     // dm_sword_hud_attach returns nil otherwise and classic controls stay). It feeds DmGamepad.m's
     // publish() through dm_touch_hud_set and hides/releases with the classic controls.
     self.swordHUD = dm_sword_hud_attach(self.view, dm_sword_hud_delegate());
+    self.swordHUD.autoresizingMask = UIViewAutoresizingNone;   // framed to layout.controls in viewDidLayoutSubviews, not autoresized
     const char *fps = getenv("DM_SHOW_FPS");
     [self showFPS:fps ? atoi(fps) != 0 : [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DMShowFPS"] boolValue]];
     [self.view setNeedsLayout]; [self.view layoutIfNeeded];
@@ -251,6 +256,19 @@ static void launcher_done(void) { [g_root startGame]; }
     if (![line isEqualToString:self.layoutLog]) { self.layoutLog = line; LOG("front end: layout %s", line.UTF8String); }
     self.pad.frame = b;
     dm_gamepad_arrange(self.pad, layout);
+    if (self.swordHUD) {
+        // The Sword HUD lives in the same rect the classic controls use:
+        // the whole view in overlay/TV layouts (unchanged), the lower
+        // controls rect when separated (portrait / iPad / Duo fold), so
+        // its controls stay off the picture and its gear sits on the
+        // classic menu button there. A frame change releases held inputs
+        // first, as dm_gamepad_arrange does for the classic pad.
+        self.swordHUD.separatedControls = layout.separated;
+        if (!CGRectEqualToRect(self.swordHUD.frame, layout.controls)) {
+            [self.swordHUD releaseAllInputs];
+            self.swordHUD.frame = layout.controls;
+        }
+    }
     if (self.fps) {   // the top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + (22 units down); u is its unit
         CGRect s = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(b, gameInsets));
         CGFloat u = layout.separated ? MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3) : MIN(b.size.height / 430.0, 1.3);
@@ -563,11 +581,16 @@ void front_edr_poll(void) {
     static _Atomic int pending; if (atomic_exchange(&pending, 1)) return;
     dispatch_async(dispatch_get_main_queue(), ^{ atomic_store(&pending, 0); hdr_screen(); });
 }
-// Offline HTML pages (web_apple.m): the page's view goes over the game view and under the gamepad, which lets touches on no control through to it while the page is
-// shown (DmGamepad.m hitTest); the page takes them as a click on what they land on, and the gamepad and controllers drive it as on the Switch
+// Offline HTML pages (web_apple.m): the page's view goes over the game view and under the gamepad (and the Sword HUD above it), which let touches on no control
+// through to it while the page is shown (DmGamepad.m / DmSwordHUD.m hitTest); the page takes them as a click on what they land on, and the gamepad and
+// controllers drive it as on the Switch
 void front_web_attach(UIView *box) {
-    UIView *v = g_root.view; box.frame = v.bounds;
-    if (g_root.game) [v insertSubview:box aboveSubview:g_root.game]; else [v addSubview:box];
+    UIView *v = g_root.view; if (!v) return;
+    box.frame = v.bounds;
+    box.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;   // rotation / window resize keeps it full-screen
+    if (g_root.pad) [v insertSubview:box belowSubview:g_root.pad];
+    else if (g_root.game) [v insertSubview:box aboveSubview:g_root.game];
+    else [v addSubview:box];
 }
 void front_web_detach(UIView *box) { (void)box; }
 // An app of several programs (main.m: dm/programs.txt; DM_EXEC_OUT is set only there). iOS cannot start the app's process again, so oe::ExecuteProgram records the next program and the

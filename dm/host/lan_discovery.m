@@ -752,6 +752,14 @@ static void svc_update(nw_browse_result_t old_r, nw_browse_result_t new_r) {
         if (strcmp(k->name, name)) continue;
         char proto[32];
         if (!eligible) svc_clear(k, txt && txt_value(txt, "nxproto", proto, sizeof proto) ? "txt" : "gone");
+        else if (strcmp(k->id, id) || strcmp(k->title, title)) {
+            // Same service name, new identity (the game behind it changed): the
+            // validated address/fail state belong to the old ID/title. Unpublish
+            // and re-admit so the new identity is validated from scratch.
+            svc_clear(k, "identity");
+            svc_admit(k, name, id, title);
+            svc_kick();
+        }
         return;
     }
     if (!eligible) return;

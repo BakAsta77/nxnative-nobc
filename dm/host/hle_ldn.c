@@ -140,7 +140,7 @@ typedef struct {
     ldn_mac accept_filter[LDN_MAX_FILTER];
     int accept_filter_count;
     // AP server state (all sockets owned exclusively by ap_thread while ap_running != 0)
-    int ap_running, ap_stop, ap_sync_dirty;
+    int ap_running, ap_stop, ap_sync_dirty, ap_thread_valid;   // valid until joined, even if the thread exited on its own
     int ap_wake[2];
     pthread_t ap_thread;
     uint8_t ap_reject_mask;
@@ -995,12 +995,31 @@ static void *ldn_ap_thread(void *raw) {
         }
     }
 
+    // Drop accepted clients properly (nodes marked disconnected, change recorded)
+    // instead of silently closing them, then close whatever is left.
+    for (int i = 0; i < LDN_MAX_CLIENTS; i++)
+        if (clients[i].fd >= 0 && clients[i].accepted) ldn_ap_drop_client(ctx, clients, i);
     pthread_mutex_lock(&ctx->relay_mu);   // guest-thread Sync broadcasts dup under this lock
     for (int i = 0; i < LDN_MAX_CLIENTS; i++)
         if (clients[i].fd >= 0) { close(clients[i].fd); clients[i].fd = -1; clients[i].accepted = 0; }
     pthread_mutex_unlock(&ctx->relay_mu);
     close(udp_fd);
     close(tcp_fd);
+    // A spontaneous exit (poll error) must not leave a live-looking AP behind:
+    // clear ap_running and leave AP_CREATED so scans/joins stop being answered.
+    // ap_thread_valid stays set so ldn_stop_ap_locked still joins this thread.
+    void *ev = NULL;
+    pthread_mutex_lock(&ctx->mu);
+    int spontaneous = !ctx->ap_stop;
+    ctx->ap_running = 0;
+    if (spontaneous && ctx->state == LDN_AP_CREATED) {
+        ctx->state = LDN_AP;
+        ctx->disconnect_reason = 4;   // DisconnectedBySystem
+        ev = ctx->state_ev;
+        LOG("[RED] ldn: AP thread exited on its own; network no longer created");
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    if (ev) hle_signal_system_event(ev);
     return NULL;
 }
 
@@ -1120,16 +1139,17 @@ static void ldn_stop_ap_locked(ldn_ctx *ctx) {
         ctx->bound_port = 0;
         return;
     }
-    if (!ctx->ap_running) return;
+    if (!ctx->ap_thread_valid) { ctx->ap_running = 0; return; }
     ctx->ap_stop = 1;
     ldn_wake_pipe(ctx->ap_wake[1]);
     pthread_t th = ctx->ap_thread;
     ctx->ap_running = 0;
     pthread_mutex_unlock(&ctx->mu);
     dm_thread_native_wait(1);
-    pthread_join(th, NULL);
+    pthread_join(th, NULL);   // joined even after a spontaneous exit (ap_running already 0)
     dm_thread_native_wait(0);
     dm_host_mutex_lock(&ctx->mu);
+    ctx->ap_thread_valid = 0;
     ldn_close_pipe(ctx->ap_wake);
     ctx->ap_stop = 0;
     ctx->ap_sync_dirty = 0;
@@ -1412,6 +1432,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
         return RES_FAIL;
     }
     ctx->ap_running = 1;
+    if (!relay) ctx->ap_thread_valid = 1;
     void *ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
     if (ev) hle_signal_system_event(ev);
@@ -1485,8 +1506,10 @@ static Result ldn_scan_relay(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int
     int total_ms = ctx->test_scan_ms > 0 ? ctx->test_scan_ms : 800;
     uint64_t start = ldn_now_ms(), next_probe = start;
     pthread_mutex_lock(&ctx->mu);   // stale-cache guard: only replies to THIS scan count
-    for (int i = 0; i < ctx->relay_scan_n; i++)
-        if (start - ctx->relay_scan[i].at_ms > 5000) ctx->relay_scan[i].at_ms = 0;
+    // Clear every stamp, not just old ones: a reply from the previous scan in the
+    // same millisecond as this scan's start otherwise counted as fresh. Probes
+    // repeat every 200ms, so a live host answers again within this scan.
+    for (int i = 0; i < ctx->relay_scan_n; i++) ctx->relay_scan[i].at_ms = 0;
     pthread_mutex_unlock(&ctx->mu);
     int probes_sent = 0, send_err = 0;
     ldn_netinfo found[16];
@@ -1506,7 +1529,7 @@ static Result ldn_scan_relay(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int
     }
     pthread_mutex_lock(&ctx->mu);
     for (int i = 0; i < ctx->relay_scan_n && nfound < 16; i++)
-        if (ctx->relay_scan[i].at_ms >= start) found[nfound++] = ctx->relay_scan[i].info;
+        if (ctx->relay_scan[i].at_ms && ctx->relay_scan[i].at_ms >= start) found[nfound++] = ctx->relay_scan[i].info;
     pthread_mutex_unlock(&ctx->mu);
     int written = 0;
     for (int i = 0; i < nfound && written < max; i++)
@@ -1856,7 +1879,10 @@ static Result ldn_get_netinfo(ldn_ctx *ctx, ldn_netinfo *out, ldn_node_update *u
             memset(&updates[i], 0, sizeof updates[i]);
             updates[i].state_change = ctx->node_changes[i];
         }
-        memset(ctx->node_changes, 0, sizeof ctx->node_changes);
+        for (int i = n; i < update_count; i++) memset(&updates[i], 0, sizeof updates[i]);
+        // Clear only what was delivered: with update_count < 8 the rest stay
+        // pending for the next call instead of being silently dropped.
+        memset(ctx->node_changes, 0, (size_t)n);
     }
     pthread_mutex_unlock(&ctx->mu);
     return RES_OK;

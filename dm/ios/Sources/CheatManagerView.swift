@@ -133,12 +133,23 @@ enum SwordCheats {
         }
     }
 
+    /// The engine stores a name in char[128] (hle_cheats.c NAME_MAX), so
+    /// the limit is 127 UTF-8 bytes, not a character count: 80 CJK
+    /// characters are 240 bytes and were truncated mid-name (possibly
+    /// mid-character) by the engine, breaking the .enabled match.
+    static let maxNameBytes = 127
+    static func truncateName(_ name: String, maxBytes: Int) -> String {
+        var name = name
+        while !name.isEmpty, name.utf8.count > maxBytes { name.removeLast() }
+        return name.trimmingCharacters(in: .whitespaces)
+    }
+
     private static func cleanName(_ raw: String, fallback: String) -> String {
-        var name = raw.filter { !"[]{}".contains($0) }
+        var name = raw.filter { !"[]{}".contains($0) && $0 != "\u{FEFF}" }
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty { name = fallback }
-        if name.count > 80 { name = String(name.prefix(80)).trimmingCharacters(in: .whitespaces) }
-        return name.isEmpty ? fallback : name
+        name = truncateName(name, maxBytes: maxNameBytes)
+        return name.isEmpty ? truncateName(fallback, maxBytes: maxNameBytes) : name
     }
 
     /// Parse Atmosphère cheat text the way dm/host/hle_cheats.c does:
@@ -150,6 +161,9 @@ enum SwordCheats {
     /// belong to one cheat named `defaultName`. Returns the cheats plus
     /// warnings worth showing (master codes, non-heap writes).
     static func parse(_ text: String, defaultName: String) -> Result<([ParsedCheat], [String]), ParseError> {
+        // A UTF-8 BOM (Windows editors) otherwise glues itself to the
+        // first [Name] header / code word and breaks the import.
+        let text = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
         var sections: [(name: String, lines: [String], words: Int)] = []
         var warnings: [String] = []
         var proseLines = 0
@@ -259,10 +273,11 @@ enum SwordCheats {
         var added = 0
         for cheat in parsed {
             guard custom.count < maxCustom else { break }
-            var name = cheat.name
+            var name = truncateName(cheat.name, maxBytes: maxNameBytes)
             var suffix = 2
             while taken.contains(name) {
-                name = "\(cheat.name) (\(suffix))"
+                let tail = " (\(suffix))"
+                name = truncateName(cheat.name, maxBytes: maxNameBytes - tail.utf8.count) + tail
                 suffix += 1
             }
             taken.insert(name)
@@ -403,6 +418,15 @@ struct CheatManagerView: View {
             .frame(width: 36, height: 36)
             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             .accessibilityHidden(true)
+    }
+
+    /// Cheat .txt as text: UTF-8 (BOM stripped by SwordCheats.parse),
+    /// or UTF-16 when its BOM says so (Windows Notepad's default).
+    private static func decodeCheatText(_ data: Data) -> String? {
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) {
+            return String(data: data, encoding: .utf16)
+        }
+        return String(data: data, encoding: .utf8)
     }
 
     var body: some View {
@@ -580,7 +604,7 @@ struct CheatManagerView: View {
                     if let data, data.count > limit {
                         message = "That file is too large for a cheat file."
                         messageIsError = true
-                    } else if let data, let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                    } else if let data, let text = Self.decodeCheatText(data), !text.isEmpty {
                         importText(text, fileName: url.lastPathComponent)
                     } else {
                         message = "Could not read that file as text."

@@ -21,7 +21,13 @@
 #import <GameController/GameController.h>
 #import <CoreMotion/CoreMotion.h>
 #import <CoreText/CoreText.h>
+#include <dispatch/dispatch.h>
+#include <limits.h>   // INT_MIN / INT_MAX (isExactInt)
+#include <math.h>     // hypot / atan2 / acos / isfinite / trunc / lrint
 #include <pthread.h>
+#include <stdio.h>    // sscanf / snprintf
+#include <stdlib.h>   // getenv / atoi / atof / calloc / abs
+#include <string.h>   // strcmp / memcpy / memset
 #include "dm.h"
 #include "dm_input.h"
 #include "stick_deadzone.h"
@@ -284,6 +290,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     NSTimeInterval _menuRevealedAt;                // timestamp of the touch event that revealed an auto-hidden gear: that touch does not open it
     CGPoint _menuPosition;                         // saved fractions [0, 1] of the safe travel area, independent of drag preview
     BOOL _menuMoved;
+    CGPoint _menuDragCenter;                       // unclamped drag target: clamping the displayed centre each move lost the overshoot, so reversing snapped the gear back early
     UIImpactFeedbackGenerator *_touchFeedback;       // one short feedback per touch-control press edge
     unsigned _hapticSticks;
     BOOL _stickShown;                              // the left stick was held at the last refresh
@@ -414,7 +421,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         else _menuMode = DmMenuModeDim;
         _menu.hidden = _menuMode == DmMenuModeOff;   // read once per start: the gear is the only way into the in-game menu, so that menu does not offer this switch
         [self showMenu];
-        NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
+        NSNumber *saved = _ignoreSaved ? nil : [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
         int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
         _tap = l == 2 && dm_opmode() == 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
         [self applyOpacity];
@@ -567,7 +574,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     [self reset];
     _tap = want;
     [self postControlsHidden:YES];
-    [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];
+    if (!_ignoreSaved) [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];
     [self applyLayout]; [self setNeedsLayout];
 }
 - (void)opmodeChanged {   // docked: Tap goes (the game reads no touch screen then), unsaved, so handheld mode at the next start brings it back
@@ -811,22 +818,23 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     }
     CGPoint delta = [pan translationInView:self];
     [pan setTranslation:CGPointZero inView:self];
-    CGPoint center = _menu.center;
-    CGPoint target = CGPointMake(MIN(CGRectGetMaxX(area), MAX(CGRectGetMinX(area), center.x + delta.x)),
-                                 MIN(CGRectGetMaxY(area), MAX(CGRectGetMinY(area), center.y + delta.y)));
+    if (state == UIGestureRecognizerStateBegan) _menuDragCenter = _menu.center;
+    _menuDragCenter = CGPointMake(_menuDragCenter.x + delta.x, _menuDragCenter.y + delta.y);
+    CGPoint target = CGPointMake(MIN(CGRectGetMaxX(area), MAX(CGRectGetMinX(area), _menuDragCenter.x)),
+                                 MIN(CGRectGetMaxY(area), MAX(CGRectGetMinY(area), _menuDragCenter.y)));
     if (_menuDragging) {
-        _menu.center = target;
+        _menu.center = target;   // displayed clamped; _menuDragCenter keeps the overshoot
         return;
     }
     if (state == UIGestureRecognizerStateEnded) {
         if (dist(target, self.defaultMenuCenter) <= K_MENU_R * self.u) {
             _menuMoved = NO;
-            [NSUserDefaults.standardUserDefaults removeObjectForKey:k_menu_position_key];
+            if (!_ignoreSaved) [NSUserDefaults.standardUserDefaults removeObjectForKey:k_menu_position_key];
         } else if ([self menuPositionLeavesControlsFree:target]) {
             _menuPosition = CGPointMake((target.x - area.origin.x) / area.size.width,
                                         (target.y - area.origin.y) / area.size.height);
             _menuMoved = YES;
-            [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(_menuPosition) forKey:k_menu_position_key];
+            if (!_ignoreSaved) [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(_menuPosition) forKey:k_menu_position_key];
         }
     }
     _menu.center = self.menuCenter;
@@ -852,13 +860,23 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     }
     return best;
 }
-- (BOOL)menuTakes:(CGPoint)p {   // the menu button takes a touch in its hit circle unless a locked key's target is nearer (the drawn keys are hidden in Tap and with a controller)
+- (BOOL)menuTakes:(CGPoint)p {   // the menu button takes a touch in its hit circle unless a control's target is nearer (the drawn keys are hidden in Tap and with a controller)
     if (_menu.hidden || _menuDragging) return NO;
     CGFloat distance = dist(p, _menu.center), radius = self.menuHitRadius;
     if (distance > radius) return NO;
-    if (_tap || _padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return YES;
+    // Sword HUD: the classic controls are hidden and the HUD already let
+    // only its gear circle through, so the gear takes it outright -- a
+    // hidden classic − / + pill target must not steal the gear's edge.
+    if (_hudMode || _tap || _padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return YES;
+    CGFloat nearest = CGFLOAT_MAX;
     int hit = [self btnAt:p];
-    return hit < 0 || distance / radius < [self buttonDistance:hit point:p];
+    if (hit >= 0) nearest = [self buttonDistance:hit point:p];
+    // A group arranged under the gear (diamond, D-pad, stick) counts too,
+    // with the same normalized distances touchesBegan picks by.
+    nearest = MIN(nearest, dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)));
+    if (self.dpadOn) nearest = MIN(nearest, dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0));
+    if (self.leftStickOn && !_floating) nearest = MIN(nearest, dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0));
+    return distance / radius < nearest;
 }
 - (uint64_t)faceAt:(CGPoint)p {   // keys under the finger in the diamond (between two keys both count)
     uint64_t m = 0; CGFloat r = self.faceHitR;
@@ -947,7 +965,10 @@ int front_web_touch(void);
         if (_menu.alpha == 0) _menuRevealedAt = e.timestamp;
         [self showMenu];
     }
-    return v == self && !_editing && front_web_touch() && ![self controlAt:p] ? nil : v;
+    // In Sword HUD mode the classic controls are hidden and the HUD above
+    // already claimed its own controls, so anything reaching this view
+    // (not the gear button) goes to the page, not to a hidden control.
+    return v == self && !_editing && front_web_touch() && (_hudMode || ![self controlAt:p]) ? nil : v;
 }
 static BOOL isDirectScreenTouch(UITouch *t) {
     if (![t respondsToSelector:@selector(type)]) return YES;
@@ -1014,7 +1035,15 @@ static BOOL isDirectScreenTouch(UITouch *t) {
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { if (_editing) [self editTouches:ts phase:2]; else [self endTouches:ts tapped:YES]; }
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { if (_editing) [self editTouches:ts phase:2]; else [self endTouches:ts tapped:NO]; }
-- (void)reset { _selTouch = nil; [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; _lCentre = self.stickHome; _rCentre = CGPointZero; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }   // floating centre back home, never saved displaced
+- (void)reset {
+    _selTouch = nil;
+    if (_editing) {   // a layout change mid-edit: no stale selection or pinch survives it
+        _sel = -1;
+        if (_pinch.enabled) { _pinch.enabled = NO; _pinch.enabled = YES; }
+        [self editSync];
+    }
+    [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; _lCentre = self.stickHome; _rCentre = CGPointZero; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute];
+}   // floating centre back home, never saved displaced
 
 // ---- Shapes ----
 static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }
@@ -1138,7 +1167,10 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
             _sel = [self groupAt:p];
             if (_sel >= 0) { _selTouch = t; CGPoint c = [self groupAnchor:_sel]; _selGrab = CGPointMake(c.x - p.x, c.y - p.y); [_touchFeedback impactOccurredWithIntensity:0.6]; [_touchFeedback prepare]; }
             [self editSync];
-        } else if (phase == 1 && t == _selTouch && _sel >= 0) {
+        } else if (phase == 1 && t == _selTouch && _sel >= 0 &&
+                   _pinch.state != UIGestureRecognizerStateBegan && _pinch.state != UIGestureRecognizerStateChanged) {
+            // While pinching, the holding finger must not also drag the
+            // group; editPinch rebases the grab when the pinch ends.
             CGRect a = self.groupArea; CGPoint q = CGPointMake(p.x + _selGrab.x, p.y + _selGrab.y);
             [self groupEnsure];
             _gPos[_sel] = CGPointMake(MIN(MAX((q.x - a.origin.x) / a.size.width, -0.5), 1.5), MIN(MAX((q.y - a.origin.y) / a.size.height, -0.5), 1.5));
@@ -1149,12 +1181,23 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 }
 - (void)editPinch:(UIPinchGestureRecognizer *)pinch {
     if (pinch.state == UIGestureRecognizerStateBegan) {
-        if (_sel < 0) _sel = [self groupAt:[pinch locationInView:self]];
+        if (_sel < 0) {
+            // The midpoint of a wide pinch can miss the group (the stick);
+            // try each finger too, as DmSwordHUD.m does.
+            _sel = [self groupAt:[pinch locationInView:self]];
+            for (NSUInteger i = 0; _sel < 0 && i < pinch.numberOfTouches; i++)
+                _sel = [self groupAt:[pinch locationOfTouch:i inView:self]];
+        }
         _pinchFrom = _sel >= 0 ? [self groupScale:_sel] : 1;
     }
     if (_sel < 0) return;
     if (pinch.state == UIGestureRecognizerStateBegan || pinch.state == UIGestureRecognizerStateChanged) { _gScale[_sel] = MIN(MAX(_pinchFrom * pinch.scale, 0.5), 2); [self editSync]; }
-    else { [self groupSave]; [self editSync]; }
+    else {
+        // Rebase the drag grab on the holding finger's current place, or
+        // the next move snaps the group by its drift during the pinch.
+        if (_selTouch) { CGPoint c = [self groupAnchor:_sel], p = [_selTouch locationInView:self]; _selGrab = CGPointMake(c.x - p.x, c.y - p.y); }
+        [self groupSave]; [self editSync];
+    }
 }
 - (void)buildEditBar {
     UIVisualEffectView *bar = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
@@ -1187,7 +1230,10 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     [NSLayoutConstraint activateConstraints:@[[all.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:16], [all.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-16],
                                               [all.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:14], [all.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-14]]];
     _editBar = bar; [self addSubview:bar];
-    _pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(editPinch:)]; _pinch.enabled = NO; [self addGestureRecognizer:_pinch];
+    _pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(editPinch:)]; _pinch.enabled = NO;
+    _pinch.cancelsTouchesInView = NO;   // holding a group with one finger and pinching with the other must not cancel the drag touch
+    _pinch.delaysTouchesEnded = NO;
+    [self addGestureRecognizer:_pinch];
 }
 - (void)placeEditBar {   // centred; moved to the top or bottom while the selected group lies under it (portrait: over the picture)
     CGRect s = UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets);
@@ -1242,7 +1288,9 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 - (void)editReset {   // this layout's groups, in this orientation, back to their built-in places and sizes
     [self groupEnsure];
     for (int g = 0; g < G_N; g++) { _gSet[g] = NO; _gScale[g] = 1; }
-    _sel = -1; [self groupSave]; [self editSync];
+    _sel = -1; _selTouch = nil;   // no stale drag/pinch touch blocks the next pick or resizes from the old scale
+    if (_pinch.enabled) { _pinch.enabled = NO; if (_editing) _pinch.enabled = YES; }
+    [self groupSave]; [self editSync];
 }
 
 - (void)postControlsHidden:(BOOL)release {
@@ -1606,12 +1654,16 @@ static UIButton *cp_button(const char *title, SEL action, int primary) {
     UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     [b addTarget:g_cp_target action:action forControlEvents:UIControlEventTouchUpInside]; return b;
 }
+static UIWindow *cp_window(void) {
+    UIWindow *w = g_view.window;
+    if (!w) for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) if ([sc isKindOfClass:UIWindowScene.class]) for (UIWindow *x in ((UIWindowScene *)sc).windows) if (x.isKeyWindow) w = x;
+    return w;
+}
 static void cp_show(void) {   // the card once per prompt; its count and its Done button follow each step
     const char *env = getenv("DM_CTRL_PROMPT_TEXT"); char t[CP_TEXTS][256];
     for (int i = 0; i < CP_TEXTS; i++) cp_text(env, i, &g_cp, t[i], sizeof t[i]);
     if (!g_cp_view) {
-        UIWindow *w = g_view.window;
-        if (!w) for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) if ([sc isKindOfClass:UIWindowScene.class]) for (UIWindow *x in ((UIWindowScene *)sc).windows) if (x.isKeyWindow) w = x;
+        UIWindow *w = cp_window();
         if (!w) return;
         if (!g_cp_target) g_cp_target = [DmCtrlPrompt new];
         UIView *scrim = [[UIView alloc] initWithFrame:w.bounds]; scrim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1661,8 +1713,17 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed) {
 }
 int front_ctrl_support(int min, int max) {
     if (!front_metal_layer()) return -1;
+    static _Atomic int busy;   // one prompt at a time: a second caller must not overwrite g_cp_done and hang the first
+    if (atomic_exchange(&busy, 1)) { LOG("[RED] front end: controller prompt already open, refusing another"); return -1; }
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!cp_window()) {
+            // No window to show the card on (scene gone / not yet up):
+            // answer "no window" (-1, front.h) instead of opening a
+            // prompt nobody can tap Done/Cancel on and hanging the guest.
+            LOG("[RED] front end: controller prompt: no window, answering without it");
+            g_cp_ok = -1; dispatch_semaphore_signal(done); return;
+        }
         [g_view reset]; kbd_reset(); dm_touch_set(NULL, 0);   // nothing the game held stays pressed while the prompt has the input
         pads_release();
         int a, b; cp_buttons(&a, &b);
@@ -1671,6 +1732,7 @@ int front_ctrl_support(int min, int max) {
         cp_show(); cp_poll();
     });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    atomic_store(&busy, 0);
     return g_cp_ok;
 }
 static int s2pad_player(s2_pad *d) { return g_merge ? 0 : pad_slot_of(&g_slots, d); }
@@ -1771,15 +1833,30 @@ void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 t
         for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
     });
 }
-void dm_gamepad_inactive(void) {   // On resign active: pause Switch 2 input until become active, and release everything held
-    dispatch_async(dispatch_get_main_queue(), ^{ g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); });
+// Release every published input now, on the caller's thread: the touch
+// bits/sticks used to clear only in the queued main-queue reset, so a held
+// touch key stayed pressed until that block ran. The view's touch-owner
+// maps are main-thread state, so that part still queues (or runs at once
+// when already on the main thread).
+static void inputs_release_now(void) {
     dm_phone_motion_set(NULL);
-    pthread_mutex_lock(&g_mu); kbd_clear_locked(); memset(g_recenter_pad, 0, sizeof g_recenter_pad); g_sticks_since = 0; g_shake_btn = 0; g_hud_btn = 0; g_hud_lx = g_hud_ly = g_hud_rx = g_hud_ry = 0; pthread_mutex_unlock(&g_mu); publish();
+    pthread_mutex_lock(&g_mu);
+    g_touch_btn = 0; g_touch_lx = g_touch_ly = g_touch_rx = g_touch_ry = 0;
+    kbd_clear_locked(); memset(g_recenter_pad, 0, sizeof g_recenter_pad); g_sticks_since = 0;
+    g_shake_btn = 0; g_hud_btn = 0; g_hud_lx = g_hud_ly = g_hud_rx = g_hud_ry = 0;
+    pthread_mutex_unlock(&g_mu);
+    publish();
+    dm_touch_set(NULL, 0);   // game touch-screen contacts too (pushGame in reset repeats it)
+}
+void dm_gamepad_inactive(void) {   // On resign active: pause Switch 2 input until become active, and release everything held
+    inputs_release_now();
+    if ([NSThread isMainThread]) { g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); }
+    else dispatch_async(dispatch_get_main_queue(), ^{ g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); });
     [g_view postControlsHidden:YES];   // Sword HUD: release held inputs too (no-op without it)
 }
 void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert such as front_user_select, which does not resign active)
-    dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
-    dm_phone_motion_set(NULL);
-    pthread_mutex_lock(&g_mu); kbd_clear_locked(); memset(g_recenter_pad, 0, sizeof g_recenter_pad); g_sticks_since = 0; g_shake_btn = 0; g_hud_btn = 0; g_hud_lx = g_hud_ly = g_hud_rx = g_hud_ry = 0; pthread_mutex_unlock(&g_mu); publish();
+    inputs_release_now();
+    if ([NSThread isMainThread]) { [g_view reset]; pads_release(); }
+    else dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
     [g_view postControlsHidden:YES];   // Sword HUD: release held inputs too (no-op without it)
 }

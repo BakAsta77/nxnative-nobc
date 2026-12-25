@@ -2,7 +2,9 @@
 #import "DmSwordHUDGlue.h"
 #import "DmGameMenu.h"   // dm_touch_hud_set / dm_gamepad_hud_mode / hidden notification
 #include "dm_input.h"     // DM_BTN_* (same header DmGamepad.m uses)
+#include <dispatch/dispatch.h>   // dispatch_once
 #include <math.h>
+#include <stdio.h>       // fprintf
 #include <stdlib.h>
 #include <string.h>
 
@@ -74,9 +76,11 @@ id<DmSwordHUDDelegate> dm_sword_hud_delegate(void) {
 
 DmSwordHUDView *dm_sword_hud_attach(UIView *parent, id<DmSwordHUDDelegate> delegate) {
     if (!parent || !dm_sword_hud_enabled()) return nil;
+    // Starts filling the parent; front_ios.m then frames it to
+    // DmLayout.controls on every layout (the lower rect when separated).
     DmSwordHUDView *hud = [[DmSwordHUDView alloc] initWithFrame:parent.bounds];
     hud.delegate = delegate;
-    hud.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    hud.autoresizingMask = UIViewAutoresizingNone;
     hud.backgroundColor = UIColor.clearColor;
     hud.opaque = NO;
     [parent addSubview:hud];

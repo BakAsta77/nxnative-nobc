@@ -45,13 +45,21 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 // Host: at mount, the committed directory commit (= $DM_SAVE) is clonefile'd as a whole tree into the working directory <commit>.work (APFS copy-on-write, nearly zero cost), and the mount points at the working directory,
 // all game reads and writes happen in the working directory; Commit = clonefile(work → <commit>.new), then renamex_np(RENAME_SWAP) swaps it atomically with commit, then the swapped-out old version is deleted.
 // Killed at any moment, commit is either the old version or the new version, never half-written / a mix of old and new; the next mount discards leftover .work / .new.
-// RomFS image (dm/tools/romfs_image.py): DM_ROMFS may name one image file instead of a folder. Its index is read at mount; a file handle is then an entry of the image
-// (IMG_HANDLE, bit 58 set, never a valid fd), read with pread at its offset in the one descriptor kept open, and a directory lists its consecutive child entries.
+// RomFS image (dm/tools/romfs_image.py): DM_ROMFS may name one image file instead of a folder. Its index is read at mount; a file handle is then a validated
+// table entry (below) holding a duplicate of the image descriptor plus the entry's offset/size, read with pread, and a directory lists its consecutive children.
 // One file instead of a few hundred thousand copies to an iPhone at full speed: a folder copy of Tears of the Kingdom's 304,000 files ran the phone's file service out of open files
-#define IMG_HANDLE(mi, k) ((1ull << 58) | ((uint64_t)(mi) << 32) | (uint64_t)(k))
-#define IMG_H(h) (((h) >> 58) == 1)
-#define IMG_M(h) ((int)(((h) >> 32) & 0x3ffffff))
-#define IMG_K(h) ((uint32_t)(h))
+// Validated file-handle table: bit 56 tag, generation in bits 16..55, slot in bits
+// 0..15 (bit 60 after FH_OUT). A handle is only ever a slot+generation pair checked
+// against this table: a forged, stale (closed, slot since reused) or out-of-range
+// handle -- host fd or RomFS image entry alike -- finds no entry and fails, instead
+// of dereferencing a mount/entry index or landing on a reused host descriptor.
+// Operations duplicate the entry's descriptor under the table lock, so a Close on
+// another thread cannot close/reuse the descriptor mid-operation either.
+#define FH_TABLE_H(h) (((h) >> 56) == 1)
+#define FH_SLOT(h) ((uint32_t)((h) & 0xffffu))
+#define FH_GEN(h) ((uint64_t)(((h) >> 16) & 0xffffffffffull))
+#define FH_HANDLE(slot, gen) ((1ull << 56) | (((uint64_t)(gen) & 0xffffffffffull) << 16) | ((uint64_t)(slot) & 0xffffu))
+enum { FH_KIND_FD = 1, FH_KIND_IMG = 2 };
 // An ARH1 index or archive that mod folders change (vf_open, "Archive members of mod folders"): bit 57 (bit 61 after FH_OUT), slot in bits 0..23, generation in bits 24..56
 #define VF_HANDLE(slot, gen) ((1ull << 57) | (((uint64_t)(gen) & 0x1ffffffffull) << 24) | ((uint64_t)(slot) & 0xffffffu))
 #define VF_H(h) (((h) >> 57) == 1)
@@ -60,15 +68,9 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 // On Horizon a FileHandle is a pointer to the SDK's FileAccessor, a heap object, so its low bits are clear, and a game may use them: Metroid Prime 4's file device masks
 // them off (handle & ~7) before ReadFile, which read image entry 7 as entry 0 (another file, then a null pointer at boot). The guest sees the host's handle shifted
 // left by 4, 16-byte aligned as AArch64 heap blocks are (the image flag then lands on bit 62, as before): FH_OUT where a handle goes to the guest, FH_IN in each call that takes one.
-// Host descriptors are stored as fd + 1 (FD_HANDLE) so valid POSIX fd 0 (e.g. when stdin is closed) encodes non-zero (0x10) and stays distinct from the null handle 0.
 #define FH_OUT(h) ((uint64_t)(h) << 4)
 #define FH_IN(h) ((uint64_t)(h) >> 4)
-#define MAX_HOST_FD 65536
-#define FD_HANDLE(fd) ((uint64_t)(fd) + 1)
-static inline int fh_fd(uint64_t h) {
-    if (!h || IMG_H(h) || VF_H(h) || h > MAX_HOST_FD) return -1;
-    return (int)(h - 1);
-}
+#define MAX_FH_HANDLES 65536
 typedef struct {
     char name[32]; char dir[1024]; char overlay[4096]; char commit[1024];
     romfs_img *img;                  // non-NULL: dir is a RomFS image file
@@ -91,9 +93,115 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
 static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
-static uint8_t g_fmode[MAX_HOST_FD];        // fd → open mode
-static _Atomic uint16_t g_ftxn[MAX_HOST_FD]; // fd → 1-based canonical transaction index, or 0
-static _Atomic uint64_t g_fgen[MAX_HOST_FD]; // fd → txn_root work_gen captured at open
+typedef struct {
+    int kind;              // 0 free, FH_KIND_FD, FH_KIND_IMG
+    int fd;                // owned descriptor (image entries: a dup of the image fd)
+    int mode;              // guest open mode
+    uint16_t txn_token;    // 1-based canonical transaction index, or 0
+    uint64_t gen;          // handle generation for this slot
+    uint64_t txn_gen;      // txn_root work_gen captured at open
+    uint64_t base, size;   // image entry offset/size (FH_KIND_IMG)
+    char *logpath;         // DM_FSLOG path, or NULL
+} fh_ent;
+static fh_ent g_fh[MAX_FH_HANDLES];
+static pthread_mutex_t g_fh_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_fh_hint;
+typedef struct {
+    int kind, fd, mode;
+    uint16_t txn_token;
+    uint64_t txn_gen, base, size;
+    char *logpath;         // owned copy, or NULL
+} fh_snap;
+// Allocate a table entry taking ownership of fd on success. Returns the host handle, or 0.
+static uint64_t fh_alloc(int kind, int fd, int mode, uint16_t txn_token, uint64_t txn_gen, uint64_t base, uint64_t size) {
+    pthread_mutex_lock(&g_fh_lock);
+    for (uint32_t n = 0; n < MAX_FH_HANDLES; n++) {
+        uint32_t slot = (g_fh_hint + n) & (MAX_FH_HANDLES - 1);
+        fh_ent *e = &g_fh[slot];
+        if (e->kind) continue;
+        uint64_t gen = (e->gen + 1) & 0xffffffffffull;
+        if (!gen) gen = 1;
+        *e = (fh_ent){.kind = kind, .fd = fd, .mode = mode, .txn_token = txn_token,
+                      .gen = gen, .txn_gen = txn_gen, .base = base, .size = size};
+        g_fh_hint = slot + 1;
+        pthread_mutex_unlock(&g_fh_lock);
+        return FH_HANDLE(slot, gen);
+    }
+    pthread_mutex_unlock(&g_fh_lock);
+    return 0;
+}
+static fh_ent *fh_lookup_locked(uint64_t h) {   // g_fh_lock held
+    if (!FH_TABLE_H(h)) return NULL;
+    fh_ent *e = &g_fh[FH_SLOT(h)];
+    return e->kind && e->gen == FH_GEN(h) ? e : NULL;
+}
+// Validate h and snapshot it, duplicating its descriptor so the caller can use it
+// without the lock. Caller closes snap->fd and frees snap->logpath. 0 = no such handle.
+static int fh_acquire(uint64_t h, fh_snap *snap) {
+    pthread_mutex_lock(&g_fh_lock);
+    fh_ent *e = fh_lookup_locked(h);
+    if (!e) { pthread_mutex_unlock(&g_fh_lock); return 0; }
+    int fd = fcntl(e->fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) { pthread_mutex_unlock(&g_fh_lock); return 0; }
+    *snap = (fh_snap){.kind = e->kind, .fd = fd, .mode = e->mode, .txn_token = e->txn_token,
+                      .txn_gen = e->txn_gen, .base = e->base, .size = e->size,
+                      .logpath = e->logpath ? strdup(e->logpath) : NULL};
+    pthread_mutex_unlock(&g_fh_lock);
+    return 1;
+}
+static int fh_peek_mode(uint64_t h) {   // guest open mode, or 0 for no such handle
+    pthread_mutex_lock(&g_fh_lock);
+    fh_ent *e = fh_lookup_locked(h);
+    int mode = e ? e->mode : 0;
+    pthread_mutex_unlock(&g_fh_lock);
+    return mode;
+}
+static int fh_valid(uint64_t h) {
+    pthread_mutex_lock(&g_fh_lock);
+    int ok = fh_lookup_locked(h) != NULL;
+    pthread_mutex_unlock(&g_fh_lock);
+    return ok;
+}
+static void fh_snap_done(fh_snap *snap) {
+    if (snap->fd >= 0) close(snap->fd);
+    snap->fd = -1;
+    free(snap->logpath);
+    snap->logpath = NULL;
+}
+// Diagnostic only (tests/log lines): the entry's descriptor without duplicating it.
+// Operations must use fh_acquire, never this.
+static inline int fh_fd(uint64_t h) {
+    pthread_mutex_lock(&g_fh_lock);
+    fh_ent *e = fh_lookup_locked(h);
+    int fd = e && e->kind == FH_KIND_FD ? e->fd : -1;
+    pthread_mutex_unlock(&g_fh_lock);
+    return fd;
+}
+static int fh_close_handle(uint64_t h) {   // 1 when h was a live table handle
+    pthread_mutex_lock(&g_fh_lock);
+    fh_ent *e = fh_lookup_locked(h);
+    if (!e) { pthread_mutex_unlock(&g_fh_lock); return 0; }
+    int fd = e->fd;
+    char *logpath = e->logpath;
+    uint64_t gen = e->gen;
+    *e = (fh_ent){.fd = -1, .gen = gen};   // gen kept: the next alloc bumps it, so this handle stays stale
+    pthread_mutex_unlock(&g_fh_lock);
+    close(fd);
+    free(logpath);
+    return 1;
+}
+static void fh_count_txn(uint16_t token, uint64_t gen, int *nopen, int *nwrite) {
+    *nopen = *nwrite = 0;
+    pthread_mutex_lock(&g_fh_lock);
+    for (int i = 0; i < MAX_FH_HANDLES; i++) {
+        const fh_ent *e = &g_fh[i];
+        if (e->kind == FH_KIND_FD && e->txn_token == token && e->txn_gen == gen) {
+            (*nopen)++;
+            *nwrite += (e->mode & (MODE_WRITE | MODE_APPEND)) != 0;
+        }
+    }
+    pthread_mutex_unlock(&g_fh_lock);
+}
 static _Atomic int g_save_writes;           // number of writes on the save mount (shared by the injection point and the commit log)
 static pthread_once_t g_save_test_once = PTHREAD_ONCE_INIT;
 static int g_save_kill_n, g_save_fail_n, g_save_fail_e;
@@ -125,10 +233,10 @@ static void save_poison(int e) { // Test helper: poison the first mounted transa
 // The default weak implementation only logs (Mac); the iOS front end provides a strong implementation of the same name that shows a native alert. Called on the game thread, the front end switches to the main thread itself
 __attribute__((weak)) void front_save_failed(int err) { LOG("front_save_failed(errno=%d): no front end attached (default weak implementation)", err); }
 // DM_FSLOG=<file>: each ReadFile logs one TSV line "seconds since boot\tguest path\toffset\tlength\tguest buffer address" (which bytes boot read, for offline reverse lookup against the manifest).
-// The path is the one the file was opened by: a host file's per descriptor (g_fdpath), a packed RomFS image entry's per mount and entry (g_imgpath, one array per mount at its first
-// logged open), as an image handle is no descriptor. Every open of an image entry is the same handle, so an entry open twice at once under two spellings logs the latest one.
+// The path is the one the file was opened by, kept per validated handle-table entry
+// (each open is its own handle, so two spellings of one file log their own paths).
 // The first open of either kind opens the log, as a game may read its RomFS before it opens any host file
-static FILE *g_fslog; static char *g_fdpath[4096]; static char **g_imgpath[MAX_MOUNT]; static _Atomic int g_fslog_ready; static pthread_mutex_t g_fslog_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_fslog; static _Atomic int g_fslog_ready; static pthread_mutex_t g_fslog_lock = PTHREAD_MUTEX_INITIALIZER;
 static void fslog_init(void) {   // under the lock: another thread's first open waits until the log is open, and its path is noted in it
     if (atomic_load_explicit(&g_fslog_ready, memory_order_acquire)) return;
     pthread_mutex_lock(&g_fslog_lock);
@@ -139,25 +247,17 @@ static void fslog_init(void) {   // under the lock: another thread's first open 
     }
     pthread_mutex_unlock(&g_fslog_lock);
 }
-static void fslog_open(uint64_t h, const char *path) {   // h: the host handle (FH_IN form), a descriptor handle or an image entry
+static void fslog_open(uint64_t h, const char *path) {   // h: the host handle (FH_IN form)
     fslog_init(); if (!g_fslog) return;
-    pthread_mutex_lock(&g_fslog_lock);
-    char **slot = NULL;
-    if (IMG_H(h)) { int mi = IMG_M(h);
-        if (!g_imgpath[mi]) g_imgpath[mi] = calloc(g_mnt[mi].img->n, sizeof *g_imgpath[mi]);
-        if (g_imgpath[mi]) slot = &g_imgpath[mi][IMG_K(h)];
-    } else {
-        int fd = fh_fd(h);
-        if (fd >= 0 && fd < 4096) slot = &g_fdpath[fd];
-    }
-    if (slot && (!*slot || strcmp(*slot, path))) { free(*slot); *slot = strdup(path); }
-    pthread_mutex_unlock(&g_fslog_lock);
-}
-static const char *fslog_path(uint64_t h) {   // under g_fslog_lock
-    const char *p = NULL;
-    if (IMG_H(h)) p = g_imgpath[IMG_M(h)] ? g_imgpath[IMG_M(h)][IMG_K(h)] : NULL;
-    else { int fd = fh_fd(h); if (fd >= 0 && fd < 4096) p = g_fdpath[fd]; }
-    return p ? p : "?";
+    char *copy = strdup(path);
+    if (!copy) return;
+    pthread_mutex_lock(&g_fh_lock);
+    fh_ent *e = fh_lookup_locked(h);
+    char *old = NULL;
+    if (e) { old = e->logpath; e->logpath = copy; copy = NULL; }
+    pthread_mutex_unlock(&g_fh_lock);
+    free(old);
+    free(copy);
 }
 
 static const char *envdir(const char *var, const char *rel, char *buf, size_t n) {
@@ -240,8 +340,15 @@ static void save_old_names(const char *from, const char *to);
 static void vf_invalidate_mount(int mi);
 static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable, const char *overlay, int sync_user) {
     const char *ov = overlay && *overlay ? overlay : "";
-    if (strlen(ov) >= sizeof g_mnt[0].overlay)
-        LOG("[RED] fs mount %s: overlay list is %zu bytes, past the %zu-byte buffer; trailing mod folders will be truncated", name, strlen(ov), sizeof g_mnt[0].overlay);
+    // No silent truncation: a name/dir/overlay past its buffer used to mount a
+    // different (truncated) target than the caller named. Refuse before touching
+    // the table. A transactional dir also needs room for ".work"/".new"/".re".
+    if (!name || !*name || !dir || !*dir ||
+        strlen(name) >= sizeof g_mnt[0].name || strlen(dir) >= sizeof g_mnt[0].dir ||
+        (txn && strlen(dir) + 6 >= sizeof g_mnt[0].dir) || strlen(ov) >= sizeof g_mnt[0].overlay) {
+        LOG("[RED] fs mount %s: name/dir/overlay too long for the mount table, refused", name ? name : "(null)");
+        return RES_FAIL;
+    }
     pthread_once(&g_txn_lock_once, txn_locks_init);
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     int back = -1, root = -1;
@@ -318,10 +425,13 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
             die("the game files %s (%s:) are missing: neither a folder nor a RomFS image (the rom mount is DM_ROMFS, or $DM_ROOT/romfs when DM_ROMFS is unset)", dir, name);
         if (S_ISREG(ist.st_mode) && !(m->img = img_open(dir))) die("the game files %s are not a complete RomFS image", dir);
     }
+    char log_dir[sizeof m->dir];
+    int log_overlay = m->overlay[0] != 0;
+    strlcpy(log_dir, m->dir, sizeof log_dir);   // snapshot under the lock: logging m-> after unlocking raced an unmount/remount reusing the entry
     pthread_mutex_unlock(&g_lock);
     if (txn_err) front_save_failed(txn_err);
     if (!ro && !txn) mkdir(dir, 0755);
-    LOG("fs mount %s: → %s%s%s", name, m->dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", m->overlay[0] ? " (overlay first)" : "");
+    LOG("fs mount %s: → %s%s%s", name, log_dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", log_overlay ? " (overlay first)" : "");
     return RES_OK;
 }
 static Result mount_save_ex(const char *name, const char *dir, int ro, int txn, int sync_user) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, sync_user); }
@@ -330,7 +440,7 @@ static Result mount(const char *name, const char *dir, int ro) { return mount_im
 
 // Add-on content and cache storage under a name the game gives back. On Horizon Unmount releases the name and the next mount under it gets the target it names: Pokémon Friends'
 // AocVersionCheker mounts each add-on as "AVCtitle", reads its AocVersion/AocVersion_<label>.json and unmounts it, and Taiko no Tatsujin: Rhythm Festival's plugin mounts cache
-// storage index 1, unmounts it, and mounts index 2 under the same name. The host's table keeps its entries, as an open image file names its entry by index (IMG_HANDLE): Unmount
+// storage index 1, unmounts it, and mounts index 2 under the same name. The host's table keeps its entries, as an open image file holds its own duplicated descriptor and entry snapshot: Unmount
 // marks a releasable entry released (host_unmount; it keeps its name for the log, and no name lookup matches it, mnt_is), and a later mount of the same target and mode takes that
 // entry back under the same lock, so cycling indices does not grow the table. A different target under a name still in use is refused with RES_PATH_EXISTS, as on Horizon.
 static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro, NULL, -1); }
@@ -623,7 +733,7 @@ static int save_poison_path(const char *path, int e) {
 }
 // What the guest asked for cannot be done (missing, existing, wrong type, not empty, a bad name or argument): Horizon answers these too, and the working copy is unchanged.
 // Any other error (ENOSPC, EIO, EACCES, EMFILE...) is the host's, where Horizon's save storage never fails: the game does not check, and its next Commit would publish an incomplete save.
-static int fs_guest_error(int e) { return e == ENOENT || e == ENOTDIR || e == EEXIST || e == EISDIR || e == ENOTEMPTY || e == ENAMETOOLONG || e == EILSEQ || e == EINVAL; }
+static int fs_guest_error(int e) { return e == ENOENT || e == ENOTDIR || e == EEXIST || e == EISDIR || e == ENOTEMPTY || e == ENAMETOOLONG || e == EILSEQ || e == EINVAL || e == ELOOP || e == EFBIG; }   // guest-caused: never poison the save transaction for these
 // The result of a failed change in a writable mount: a host error also refuses the save's next commit (the committed version stays, the front end is told).
 static Result save_path_error(const char *op, const char *path) {
     int e = errno;
@@ -965,7 +1075,23 @@ HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKci", "fsp-srv; cache storage → host 
     char b[1100]; cache_dir(index, b, sizeof b); mkdir(b, 0755); return mount_releasable(name, b, 0);
 }
 HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes the host directory", Result, h_fs_DeleteCache, int index) {
-    char b[1100]; rm_tree(cache_dir(index, b, sizeof b)); unlink(cache_size_path(index, b, sizeof b)); return RES_OK;
+    if (index < 0 || index > 0xFFFF) return RES_FAIL;
+    char b[1100];
+    const char *dir = cache_dir(index, b, sizeof b);
+    if (strlen(dir) + 6 >= sizeof b) return RES_FAIL;   // truncated path, or no room for cache_size_path's ".size"
+    PATH_LOCK();   // held across the delete so a mount cannot take the directory mid-delete
+    for (int i = 0; i < g_nmnt; i++)
+        if (!g_mnt[i].released && !strcmp(g_mnt[i].dir, dir)) return RES_TARGET_LOCKED;   // mounted: deleting under it corrupts the live mount
+    struct stat st;
+    if (lstat(dir, &st)) return errno == ENOENT ? RES_PATH_NOT_FOUND : RES_FAIL;
+    if (!S_ISDIR(st.st_mode)) return RES_FAIL;
+    if (rm_tree(dir)) { LOG("[RED] fs delete cache storage %d: %s failed errno=%d", index, dir, errno); return RES_FAIL; }
+    char sp[1100];
+    if (unlink(cache_size_path(index, sp, sizeof sp)) && errno != ENOENT) {
+        LOG("[RED] fs delete cache storage %d: size record %s failed errno=%d", index, sp, errno);
+        return RES_FAIL;
+    }
+    return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
 // Stable per-user save paths (account_users.h). Unknown UIDs never fall back to user 1.
@@ -1318,7 +1444,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
     // discarded tree: what is written through it is lost at the next commit. Named so a game that does this shows itself before the host follows Horizon's rule (open)
     int nopen = 0, nwrite = 0; uint16_t token = (uint16_t)(txn + 1);
     uint64_t gen = atomic_load(&g_mnt[txn].work_gen);
-    for (int k = 0; k < MAX_HOST_FD; k++) if (atomic_load(&g_ftxn[k]) == token && atomic_load(&g_fgen[k]) == gen) { nopen++; nwrite += (g_fmode[k] & (MODE_WRITE | MODE_APPEND)) != 0; }
+    fh_count_txn(token, gen, &nopen, &nwrite);
     if (nwrite) { static int red; if (red++ < 8) LOG("[RED] save commit with %d file(s) open for writing in this transaction (%d open in all); Horizon refuses such a commit, the host goes on", nwrite, nopen); }
     if (perr) {                                                         // a write failed in this transaction: refuse the commit, discard the working directory
         char torn[512] = ""; size_t tl = 0; DIR *d0 = opendir(g_mnt[i].dir); struct dirent *e0;   // record files truncated to 0 bytes (the damage that would enter the save if committed as usual)
@@ -2063,13 +2189,28 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     int mi; int64_t k;
     if (img_path(path, &mi, &k)) {
         if (k < 0) return err_res("open", path);
-        if (!g_mnt[mi].img->e[k].type) return RES_PATH_NOT_FOUND;
         if (mode & (MODE_WRITE | MODE_APPEND)) { log_ro_write(path); return RES_FAIL; }
-        img_ent *ent = &g_mnt[mi].img->e[k];   // a damaged file is named once, at its first open
-        if ((ent->flags & IMG_ENT_DAMAGED) && !(__atomic_fetch_or(&ent->flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED))
-            LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);
-        *out = FH_OUT(IMG_HANDLE(mi, k));
-        fslog_open(IMG_HANDLE(mi, k), path);
+        // Snapshot the entry under the path lock and duplicate the image descriptor:
+        // the handle then names this entry's bytes even if the mount is later
+        // released/reused, and no later operation dereferences the mount table.
+        int img_fd = -1;
+        uint64_t base = 0, size = 0;
+        {
+            PATH_LOCK();
+            if (mi < 0 || mi >= g_nmnt || !g_mnt[mi].img || k >= (int64_t)g_mnt[mi].img->n) return RES_PATH_NOT_FOUND;
+            img_ent *ent = &g_mnt[mi].img->e[k];
+            if (!ent->type) return RES_PATH_NOT_FOUND;
+            if ((ent->flags & IMG_ENT_DAMAGED) && !(__atomic_fetch_or(&ent->flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED))
+                LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);
+            img_fd = fcntl(g_mnt[mi].img->fd, F_DUPFD_CLOEXEC, 0);
+            base = ent->a;
+            size = ent->b;
+        }
+        if (img_fd < 0) return RES_FAIL;
+        uint64_t handle = fh_alloc(FH_KIND_IMG, img_fd, MODE_READ, 0, 0, base, size);
+        if (!handle) { close(img_fd); return RES_FAIL; }
+        *out = FH_OUT(handle);
+        fslog_open(handle, path);
         if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → image entry %lld", (now_ns() - g_t0_ns) / 1e9, path, mode, (long long)k);
         return RES_OK;
     }
@@ -2079,14 +2220,15 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (fd < 0) return mode & (MODE_WRITE | MODE_APPEND) ? save_path_error("open", path) : err_res("open", hp);
     struct stat st; fstat(fd, &st);
     if (S_ISDIR(st.st_mode)) { close(fd); return RES_PATH_NOT_FOUND; }
-    if (fd >= MAX_HOST_FD) die("fd beyond the table");
-    g_fmode[fd] = (uint8_t)mode; *out = FH_OUT(FD_HANDLE(fd));
-    { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; uint16_t token = 0; uint64_t gen = 0;
+    uint16_t token = 0; uint64_t gen = 0;
+    { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0;
       for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, ln) && g_mnt[i].txn_root >= 0) {
           int txn = g_mnt[i].txn_root; token = (uint16_t)(txn + 1); gen = atomic_load(&g_mnt[txn].work_gen); break;
-      }
-      atomic_store(&g_fgen[fd], gen); atomic_store(&g_ftxn[fd], token); }
-    fslog_open(FD_HANDLE(fd), path);
+      } }
+    uint64_t handle = fh_alloc(FH_KIND_FD, fd, mode, token, gen, 0, 0);
+    if (!handle) { close(fd); return RES_FAIL; }
+    *out = FH_OUT(handle);
+    fslog_open(handle, path);
     log_document_mod_open(path, hp);
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
     return RES_OK;
@@ -2094,8 +2236,14 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
 // sz bytes of fd at pos into the guest's buf (prepared by the caller); *got_out: how many came before the end of the file
 static Result read_at(int fd, int64_t pos, void *buf, size_t sz, size_t *got_out, int *reprep) {
     size_t got = 0;
+    if (pos < 0) { errno = EINVAL; return err_res("pread", "fd"); }
     while (got < sz) {
-        ssize_t r = pread(fd, (uint8_t *)buf + got, sz - got, pos + got);
+        // Chunk so pos + got never overflows int64 (a guest offset near INT64_MAX).
+        uint64_t room = (uint64_t)(INT64_MAX - pos) - got;
+        size_t want = sz - got;
+        if ((uint64_t)want > room) want = (size_t)room;
+        if (!want) break;
+        ssize_t r = pread(fd, (uint8_t *)buf + got, want, pos + (int64_t)got);
         if (r < 0) { if (errno == EINTR) continue;
             // The graphics layer write-protects tracked pages again after each upload (nvn_dirty.c), so a page made writable above can be read-only again by the time pread
             // writes it: a plain write would fault into the tracker's handler, a system call gets EFAULT. Prepare the rest again (unprotect, mark dirty) and read on. Monster Train 2
@@ -2139,24 +2287,48 @@ static Result vf_read_ard(const vf_pair_t *p, int64_t off, void *buf, size_t sz,
     }
     *got_out = got; return RES_OK;
 }
+// Acquire the transaction read lock for a transactional handle and reject handles
+// opened before a rollback (their work tree was discarded). Used by reads too: a
+// stale read must not observe the discarded tree.
+static int txn_enter(const fh_snap *snap, const char *op, pthread_rwlock_t **guard, int *stale) {
+    int txn = snap->txn_token ? snap->txn_token - 1 : -1;
+    *stale = 0;
+    if (txn >= 0) {
+        *guard = &g_txn_lock[txn];
+        pthread_rwlock_rdlock(*guard);
+        if (snap->txn_gen != atomic_load(&g_mnt[txn].work_gen)) {
+            static _Atomic int stale_red;
+            if (atomic_fetch_add(&stale_red, 1) < 8) LOG("[RED] fs %s on fd %d rejected: handle opened before save rollback", op, snap->fd);
+            *stale = 1;
+        }
+    }
+    return txn;
+}
 HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request();
     SDK_HANDLE(h, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", Result (*)(size_t *, uint64_t, int64_t, void *, size_t), RES_FAIL, out, h, off, buf, sz);
     h = FH_IN(h);
     if (!h) { *out = 0; return RES_FAIL; }   // null handle (e.g. a game keeping handle 0 after a failed open)
     size_t got = 0; int reprep = 0, fd = -1; int64_t base = 0;
     vf_pair_t *vfp = NULL; int vf_is_arh = 0; char vf_lpath[600] = "";
-    if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
-        const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
-        fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
-        sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
-    } else if (VF_H(h)) {
+    fh_snap snap __attribute__((cleanup(fh_snap_done))) = {.fd = -1};
+    pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
+    if (VF_H(h)) {
         if (!vf_handle_pin(h, &vfp, &vf_is_arh)) { *out = 0; return RES_FAIL; }
         uint64_t vlen = vf_is_arh ? vfp->idx_size : vfp->ard_size;
         sz = off < 0 || (uint64_t)off >= vlen ? 0 : (size_t)(vlen - (uint64_t)off) < sz ? (size_t)(vlen - (uint64_t)off) : sz;
         if (g_fslog) snprintf(vf_lpath, sizeof vf_lpath, "%s:%s.%s", vfp->mnt_name, vfp->stem, vf_is_arh ? "arh" : "ard");
     } else {
-        fd = fh_fd(h);
-        if (fd < 0) { *out = 0; return RES_FAIL; }
+        if (!fh_acquire(h, &snap)) { *out = 0; return RES_FAIL; }   // forged/stale handle: no entry, no dereference
+        fd = snap.fd;
+        if (snap.kind == FH_KIND_IMG) {   // read the duplicated image descriptor at the entry's offset, never past its end
+            base = snap.base > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)snap.base;
+            sz = off < 0 || (uint64_t)off >= snap.size ? 0 : (size_t)(snap.size - (uint64_t)off) < sz ? (size_t)(snap.size - (uint64_t)off) : sz;
+        } else {
+            int stale = 0;
+            (void)txn_enter(&snap, "ReadFile", &txn_guard, &stale);
+            if (stale) { *out = 0; return RES_FAIL; }
+            if (off < 0) sz = 0;
+        }
     }
     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
     Result rr;
@@ -2165,49 +2337,35 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         else rr = vf_read_ard(vfp, off, buf, sz, &got);
         vf_pair_unref(vfp);
     } else {
-        rr = read_at(fd, base + off, buf, sz, &got, &reprep);
+        rr = sz ? read_at(fd, base + (off < 0 ? 0 : off), buf, sz, &got, &reprep) : RES_OK;   // base+off bounded by the entry clamp / read_at chunking
     }
     if (rr != RES_OK) return rr;
     *out = got;
     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
         static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
         uint64_t fh = 0xcbf29ce484222325ull; if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((uint8_t *)buf)[i]) * 0x100000001b3ull;
-        const char *lp = vf_lpath[0] ? vf_lpath : fslog_path(h);
+        const char *lp = vf_lpath[0] ? vf_lpath : snap.logpath ? snap.logpath : "?";
         if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, lp, (long long)off, got, buf, (unsigned long long)fh);
         else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, lp, (long long)off, got, buf);
         pthread_mutex_unlock(&g_fslog_lock); }
     if (g_flag.fs) {   // Read metering: print a line every 64 MiB accumulated or every 1000 reads
         static uint64_t n, bytes, next_b = 64 << 20; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
         pthread_mutex_lock(&m); n++; bytes += got;
-        if (bytes >= next_b || n % 1000 == 0) { LOG("fs read total: %llu reads %.1f MiB (this one: fd %d offset %#llx length %#zx)", n, bytes / 1048576.0, fd, off, got); if (bytes >= next_b) next_b += 64 << 20; }
+        if (bytes >= next_b || n % 1000 == 0) { LOG("fs read total: %llu reads %.1f MiB (this one: fd %d offset %#llx length %#zx)", (unsigned long long)n, bytes / 1048576.0, fd, (unsigned long long)off, got); if (bytes >= next_b) next_b += 64 << 20; }
         pthread_mutex_unlock(&m);
     }
     return RES_OK;
 }
-// Acquire the transaction read lock for a writable fd and reject handles opened before a rollback.
-static int txn_write_enter(int fd, const char *op, pthread_rwlock_t **guard, int *stale) {
-    uint16_t token = atomic_load(&g_ftxn[fd]);
-    uint64_t gen = atomic_load(&g_fgen[fd]);
-    int txn = token ? token - 1 : -1;
-    *stale = 0;
-    if (txn >= 0) {
-        *guard = &g_txn_lock[txn];
-        pthread_rwlock_rdlock(*guard);
-        if (gen != atomic_load(&g_mnt[txn].work_gen)) {
-            static _Atomic int stale_red;
-            if (atomic_fetch_add(&stale_red, 1) < 8) LOG("[RED] fs %s on fd %d rejected: handle opened before save rollback", op, fd);
-            *stale = 1;
-        }
-    }
-    return txn;
-}
 HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp-srv → pwrite(2)", Result, h_fs_WriteFile, uint64_t h, int64_t off, const void *buf, size_t sz, const void *opt) { dm_thread_service_request();
     SDK_HANDLE(h, "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", Result (*)(uint64_t, int64_t, const void *, size_t, const void *), RES_FAIL, h, off, buf, sz, opt);
     h = FH_IN(h);
-    int fd = fh_fd(h);
-    if (fd < 0) return RES_FAIL;
+    fh_snap snap __attribute__((cleanup(fh_snap_done))) = {.fd = -1};
+    if (!fh_acquire(h, &snap) || snap.kind != FH_KIND_FD) return RES_FAIL;
+    int fd = snap.fd;
+    // Guest errors are refused before any I/O and never poison the save transaction.
+    if (off < 0 || !(snap.mode & (MODE_WRITE | MODE_APPEND))) return RES_FAIL;
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
-    int stale = 0, txn = txn_write_enter(fd, "WriteFile", &txn_guard, &stale);
+    int stale = 0, txn = txn_enter(&snap, "WriteFile", &txn_guard, &stale);
     if (stale) return RES_FAIL;
     (void)opt; size_t put = 0;
     if (txn >= 0) {                                                     // Save write injection point (for deterministic regression; only writes on the save mount are counted)
@@ -2218,8 +2376,12 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
         if (g_save_fail_n && n == g_save_fail_n) { LOG("DM_TEST_FS_FAIL: save write #%d returns failure errno=%d", n, g_save_fail_e); errno = g_save_fail_e; save_poison_txn(txn, g_save_fail_e); return err_res("pwrite (injected)", "fd"); }
     }
     while (put < sz) {
-        ssize_t r = pwrite(fd, (const uint8_t *)buf + put, sz - put, off + put);
-        if (r < 0) { if (errno == EINTR) continue; if (txn >= 0) save_poison_txn(txn, errno); return err_res("pwrite", "fd"); }
+        uint64_t room = (uint64_t)(INT64_MAX - off) - put;   // chunk so off + put never overflows int64
+        size_t want = sz - put;
+        if ((uint64_t)want > room) want = (size_t)room;
+        if (!want) { errno = EFBIG; return err_res("pwrite", "fd"); }
+        ssize_t r = pwrite(fd, (const uint8_t *)buf + put, want, off + (int64_t)put);
+        if (r < 0) { if (errno == EINTR) continue; if (txn >= 0 && !fs_guest_error(errno)) save_poison_txn(txn, errno); return err_res("pwrite", "fd"); }
         if (r == 0) { errno = ENOSPC; if (txn >= 0) save_poison_txn(txn, ENOSPC); return err_res("pwrite (wrote 0 bytes)", "fd"); }   // This used to loop forever here
         put += r;
     }
@@ -2229,7 +2391,6 @@ HLE_FORCE("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", 
     SDK_HANDLE(h, "_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", Result (*)(int64_t *, uint64_t), RES_FAIL, out, h);
     h = FH_IN(h);
     if (!h) return RES_FAIL;
-    if (IMG_H(h)) { *out = (int64_t)g_mnt[IMG_M(h)].img->e[IMG_K(h)].b; return RES_OK; }
     if (VF_H(h)) {
         vf_pair_t *p = NULL; int is_arh = 0;
         if (!vf_handle_pin(h, &p, &is_arh)) return RES_FAIL;
@@ -2237,26 +2398,34 @@ HLE_FORCE("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", 
         vf_pair_unref(p);
         return RES_OK;
     }
-    int fd = fh_fd(h);
-    if (fd < 0) return RES_FAIL;
-    struct stat st; if (fstat(fd, &st)) return err_res("fstat", "fd");
+    fh_snap snap __attribute__((cleanup(fh_snap_done))) = {.fd = -1};
+    if (!fh_acquire(h, &snap)) return RES_FAIL;
+    if (snap.kind == FH_KIND_IMG) { *out = snap.size > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)snap.size; return RES_OK; }
+    pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
+    int stale = 0;
+    (void)txn_enter(&snap, "GetFileSize", &txn_guard, &stale);
+    if (stale) return RES_FAIL;
+    struct stat st; if (fstat(snap.fd, &st)) return err_res("fstat", "fd");
     *out = st.st_size; return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)", Result, h_fs_SetFileSize, uint64_t h, int64_t sz) { dm_thread_service_request();
     SDK_HANDLE(h, "_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", Result (*)(uint64_t, int64_t), RES_FAIL, h, sz);
     h = FH_IN(h);
-    int fd = fh_fd(h);
-    if (fd < 0) return RES_FAIL;
+    fh_snap snap __attribute__((cleanup(fh_snap_done))) = {.fd = -1};
+    if (!fh_acquire(h, &snap) || snap.kind != FH_KIND_FD) return RES_FAIL;
+    if (sz < 0 || !(snap.mode & (MODE_WRITE | MODE_APPEND))) return RES_FAIL;   // guest error: no poison
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
-    int stale = 0, txn = txn_write_enter(fd, "SetFileSize", &txn_guard, &stale);
+    int stale = 0, txn = txn_enter(&snap, "SetFileSize", &txn_guard, &stale);
     if (stale) return RES_FAIL;
-    if (!ftruncate(fd, sz)) return RES_OK;
-    if (txn >= 0) save_poison_txn(txn, errno);
+    if (!ftruncate(snap.fd, sz)) return RES_OK;
+    if (txn >= 0 && !fs_guest_error(errno)) save_poison_txn(txn, errno);
     return err_res("ftruncate", "fd");
 }
 HLE_FORCE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv; host writes are already in the page cache, flushing is a no-op", Result, h_fs_FlushFile, uint64_t h) { dm_thread_service_request();
     SDK_HANDLE(h, "_ZN2nn2fs9FlushFileENS0_10FileHandleE", Result (*)(uint64_t), RES_FAIL, h);
-    return RES_OK; }
+    h = FH_IN(h);
+    if (VF_H(h)) { vf_pair_t *p = NULL; int is_arh = 0; if (!vf_handle_pin(h, &p, &is_arh)) return RES_FAIL; vf_pair_unref(p); return RES_OK; }
+    return fh_valid(h) ? RES_OK : RES_FAIL; }   // a forged/stale handle is not a successful flush
 HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) { dm_thread_service_request();
     if (sdk_handle_known(h)) {   // forgotten first: the SDK frees the accessor, and its address may come back from the next open
         sdk_handle_forget(h);
@@ -2265,23 +2434,19 @@ HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void,
         return;
     }
     h = FH_IN(h);
-    if (!h || IMG_H(h)) return;   // null handle after a failed open; an image entry holds no descriptor
+    if (!h) return;   // null handle after a failed open
     if (VF_H(h)) { vf_handle_close(h); return; }
-    int fd = fh_fd(h);
-    if (fd < 0) return;
-    g_fmode[fd] = 0; atomic_store(&g_ftxn[fd], 0); atomic_store(&g_fgen[fd], 0);
-    close(fd); }
+    (void)fh_close_handle(h); }   // stale/forged/double close finds no entry and closes nothing
 HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) {
     SDK_HANDLE(h, "_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", int (*)(uint64_t), 0, h);
     h = FH_IN(h);
-    if (IMG_H(h)) return MODE_READ;
     if (VF_H(h)) { vf_pair_t *p = NULL; int is_arh = 0; if (!vf_handle_pin(h, &p, &is_arh)) return 0; vf_pair_unref(p); return MODE_READ; }
-    int fd = fh_fd(h);
-    return fd >= 0 ? g_fmode[fd] : 0; }
+    return fh_peek_mode(h); }
 
 // ---------- Path operations ----------
 HLE_FORCE("_ZN2nn2fs10CreateFileEPKcl", "fsp-srv → open(O_CREAT|O_EXCL)+ftruncate", Result, h_fs_CreateFile, const char *path, int64_t sz) { dm_thread_service_request();
     SDK_PATH(path, "_ZN2nn2fs10CreateFileEPKcl", Result (*)(const char *, int64_t), path, sz);
+    if (sz < 0) return RES_FAIL;   // guest error: create nothing, poison nothing
     int mi; int64_t k; if (img_path(path, &mi, &k)) return k >= 0 ? RES_PATH_EXISTS : RES_FAIL;   // as RW_CREATE answers on a read-only folder
     HP_ACCESS(path, 1, 1); RW_CREATE();
     int fd = open(hp, O_WRONLY | O_CREAT | O_EXCL, 0644);
@@ -2318,7 +2483,8 @@ static int rm_tree(const char *p) {
     DIR *d = opendir(p); if (!d) return -1;
     struct dirent *e; char c[1024]; int rc = 0;
     while ((e = dir_next(d))) {
-        snprintf(c, sizeof c, "%s/%s", p, e->d_name);
+        // A truncated child path can name a wrong sibling: refuse, never delete it.
+        if (snprintf(c, sizeof c, "%s/%s", p, e->d_name) >= (int)sizeof c) { errno = ENAMETOOLONG; rc = -1; break; }
         if ((rc = rm_entry(c))) break;   // keep the first failure, before readdir can clear errno
     }
     int err = errno; closedir(d);
@@ -2336,7 +2502,7 @@ HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively d
     DIR *d = opendir(hp); if (!d) return save_path_error("cleandir", path);
     struct dirent *e; char c[1024]; int rc = 0;
     while ((e = dir_next(d))) {
-        snprintf(c, sizeof c, "%s/%s", hp, e->d_name);
+        if (snprintf(c, sizeof c, "%s/%s", hp, e->d_name) >= (int)sizeof c) { errno = ENAMETOOLONG; rc = -1; break; }
         if ((rc = rm_entry(c))) break;
     }
     int err = errno; closedir(d);
@@ -2398,6 +2564,27 @@ typedef struct {
     const char **snap_sorted;
     int mode;
 } dirh_t;
+// Live-directory registry, guarded by g_path_lock: a directory handle is a raw
+// pointer, so it is only ever dereferenced after proving membership here. A
+// double-close, a forged handle, or a close racing a read on another thread
+// (readers hold g_path_lock) can no longer free memory still in use.
+#define MAX_DIR_HANDLES 8192
+static dirh_t *g_dirs[MAX_DIR_HANDLES];
+static int dir_register_locked(dirh_t *h) {   // g_path_lock held
+    for (int i = 0; i < MAX_DIR_HANDLES; i++)
+        if (!g_dirs[i]) { g_dirs[i] = h; return 1; }
+    return 0;
+}
+static int dir_live_locked(uint64_t hh) {   // g_path_lock held; compares values only, never dereferences hh
+    for (int i = 0; i < MAX_DIR_HANDLES; i++)
+        if ((uint64_t)g_dirs[i] == hh) return 1;
+    return 0;
+}
+static int dir_unregister_locked(uint64_t hh) {   // g_path_lock held
+    for (int i = 0; i < MAX_DIR_HANDLES; i++)
+        if ((uint64_t)g_dirs[i] == hh) { g_dirs[i] = NULL; return 1; }
+    return 0;
+}
 static int cstr_ptr_cmp(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
@@ -2523,6 +2710,10 @@ HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → o
         dirh_t *h = calloc(1, sizeof *h);
         if (!h) return err_res("directory allocation", path);
         h->img = m; h->img_first = x->a; h->img_count = x->b; h->mode = mode; strlcpy(h->path, open_path, sizeof h->path);
+        {
+            PATH_LOCK();
+            if (!dir_register_locked(h)) { free(h); errno = EMFILE; return err_res("opendir", path); }
+        }
         *out = (uint64_t)h; return RES_OK;
     }
     HP(open_path); DIR *d = opendir(hp);
@@ -2535,12 +2726,19 @@ HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → o
         closedir(d); h->d = NULL;
         break;
     }
+    if (!dir_register_locked(h)) {   // HP still holds g_path_lock here
+        if (h->d) closedir(h->d);
+        free(h->snap_sorted); free(h->snap); free(h);
+        errno = EMFILE; return err_res("opendir", hp);
+    }
     *out = (uint64_t)h; return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", "fsp-srv → readdir(3)", Result, h_fs_ReadDirectory, int64_t *count, DirectoryEntry *ents, uint64_t hh, int64_t max) { dm_thread_service_request();
     SDK_HANDLE(hh, "_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", Result (*)(int64_t *, DirectoryEntry *, uint64_t, int64_t), RES_FAIL, count, ents, hh, max);
     if (!hh) { *count = 0; return RES_FAIL; }
-    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0; struct dirent *e;
+    PATH_LOCK();
+    if (!dir_live_locked(hh)) { *count = 0; return RES_FAIL; }
+    dirh_t *h = (dirh_t *)hh; int64_t n = 0; struct dirent *e;
     if (!h->d) {
         while (n < max && h->psnap < h->nsnap) {
             DirectoryEntry *src = &h->snap[h->psnap++];
@@ -2580,6 +2778,8 @@ HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → close
         return;
     }
     if (!hh) return;   // the game also closes after a failed open (handle 0): nothing to do in the original either
+    PATH_LOCK();   // readers hold this lock, so unregister+free cannot race a read; a double/forged close finds nothing and frees nothing
+    if (!dir_unregister_locked(hh)) return;
     dirh_t *h = (dirh_t *)hh; if (h->d) closedir(h->d); free(h->snap_sorted); free(h->snap); free(h);
 }
 
@@ -2627,7 +2827,9 @@ HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE", "fsp-sr
           uint64_t h, int64_t off, void *buf, size_t sz, const void *opt) { (void)opt; return h_fs_ReadFileExact(h, off, buf, sz); }
 HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv; directory entry count (filtered by the mode given at open, read position untouched)", Result, h_fs_DirCount, int64_t *out, uint64_t hh) { dm_thread_service_request();
     SDK_HANDLE(hh, "_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", Result (*)(int64_t *, uint64_t), RES_FAIL, out, hh);
-    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0;
+    PATH_LOCK();
+    if (!hh || !dir_live_locked(hh)) return RES_FAIL;
+    dirh_t *h = (dirh_t *)hh; int64_t n = 0;
     if (!h->d) {
         int want = h->mode & (DIRMODE_DIR | DIRMODE_FILE);
         if (want) {

@@ -192,13 +192,80 @@ struct ModStore {
     static let maxPathLength = 1024
     static let maxPathDepth = 32
 
+    /// Reject a hostile/corrupt ZIP before Archive() parses its whole
+    /// central directory into memory: the entry cap in install() only
+    /// runs after that parse, so a directory claiming millions of
+    /// entries was fully materialised first. Read only the end-of-
+    /// central-directory record (and the ZIP64 record when its fields
+    /// are saturated) and bound entries / directory size / offsets
+    /// against the file size before handing the file to ZIPFoundation.
+    private func preflightZip(_ zip: URL, fileSize: UInt64) throws {
+        func le16(_ b: [UInt8], _ o: Int) -> Int { Int(b[o]) | Int(b[o + 1]) << 8 }
+        func le32(_ b: [UInt8], _ o: Int) -> UInt64 {
+            UInt64(b[o]) | UInt64(b[o + 1]) << 8 | UInt64(b[o + 2]) << 16 | UInt64(b[o + 3]) << 24
+        }
+        func le64(_ b: [UInt8], _ o: Int) -> UInt64 { le32(b, o) | le32(b, o + 4) << 32 }
+        func sig(_ b: [UInt8], _ o: Int, _ c: UInt8, _ d: UInt8) -> Bool {
+            b[o] == 0x50 && b[o + 1] == 0x4B && b[o + 2] == c && b[o + 3] == d
+        }
+        guard fileSize >= 22, let handle = try? FileHandle(forReadingFrom: zip) else {
+            throw ModError("That file is not a valid ZIP.")
+        }
+        defer { try? handle.close() }
+        let tailCount = Int(min(fileSize, UInt64(22 + 65_535)))
+        try handle.seek(toOffset: fileSize - UInt64(tailCount))
+        guard let tail = try handle.read(upToCount: tailCount), tail.count == tailCount else {
+            throw ModError("That file is not a valid ZIP.")
+        }
+        let bytes = [UInt8](tail)
+        var eocd: Int? = nil
+        var i = bytes.count - 22
+        while i >= 0 {
+            if sig(bytes, i, 0x05, 0x06), le16(bytes, i + 20) == bytes.count - (i + 22) { eocd = i; break }
+            i -= 1
+        }
+        guard let eocd else { throw ModError("That file is not a valid ZIP.") }
+        var entries = UInt64(le16(bytes, eocd + 10))
+        var cdSize = le32(bytes, eocd + 12)
+        var cdOffset = le32(bytes, eocd + 16)
+        if entries == 0xFFFF || cdSize == 0xFFFF_FFFF || cdOffset == 0xFFFF_FFFF {
+            // ZIP64: locator (20 bytes) sits just before the EOCD and
+            // points at the 56-byte ZIP64 end record.
+            guard eocd >= 20, sig(bytes, eocd - 20, 0x06, 0x07) else {
+                throw ModError("That file is not a valid ZIP.")
+            }
+            let recordOffset = le64(bytes, eocd - 20 + 8)
+            guard recordOffset <= fileSize, fileSize - recordOffset >= 56 else { throw ModError("That file is not a valid ZIP.") }
+            try handle.seek(toOffset: recordOffset)
+            guard let record = try handle.read(upToCount: 56), record.count == 56 else {
+                throw ModError("That file is not a valid ZIP.")
+            }
+            let rb = [UInt8](record)
+            guard sig(rb, 0, 0x06, 0x06) else { throw ModError("That file is not a valid ZIP.") }
+            entries = le64(rb, 32)
+            cdSize = le64(rb, 40)
+            cdOffset = le64(rb, 48)
+        }
+        // Each directory entry is 46 fixed bytes + name (capped at
+        // maxPathLength in install) + extra/comment; bound the whole
+        // directory so the parse Archive() is about to do is bounded.
+        let maxCDSize = UInt64(Self.maxEntries) * UInt64(46 + Self.maxPathLength + 256)
+        let (cdEnd, overflow) = cdOffset.addingReportingOverflow(cdSize)
+        guard entries <= UInt64(Self.maxEntries), cdSize <= maxCDSize,
+              !overflow, cdEnd <= fileSize else {
+            throw ModError("The ZIP has too many files to install.")
+        }
+    }
+
     func install(_ zip: URL) throws {
         let scoped = zip.startAccessingSecurityScopedResource()
         defer { if scoped { zip.stopAccessingSecurityScopedResource() } }
-        if let size = (try? zip.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 0,
-           UInt64(size) > Self.maxTotalBytes {
+        let size = (try? zip.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size > 0 else { throw ModError("That file is not a valid ZIP.") }
+        guard UInt64(size) <= Self.maxTotalBytes else {
             throw ModError("The ZIP is too large to install.")
         }
+        try preflightZip(zip, fileSize: UInt64(size))
         let archive = try Archive(url: zip, accessMode: .read)
         var files: [(Entry, [String])] = []
         var prefix: String?

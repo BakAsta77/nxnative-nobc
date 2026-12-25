@@ -33,6 +33,12 @@ typedef NS_ENUM(NSInteger, DmSwordHUDButton) {
 @property (nonatomic, weak, nullable) id<DmSwordHUDDelegate> delegate;
 @property (nonatomic) BOOL showMapParty;           // default NO (macros)
 @property (nonatomic) BOOL showDpad;               // default YES (menus)
+// front_ios.m frames this view to DmLayout.controls and sets this when that
+// rect is separated from the picture (portrait / iPad / Duo fold): control
+// diameters are then capped by the controls rect's width (as DmGamepad.m's
+// separated unit is) and the gear centre aligns with the classic menu
+// button's centre in that rect, instead of scaling with the full height.
+@property (nonatomic) BOOL separatedControls;
 @property (nonatomic, readonly) BOOL editing;
 - (void)beginEditing;   // drag/pinch controls; game gets no input meanwhile
 - (void)endEditing;     // save layout and leave edit mode

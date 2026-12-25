@@ -6,7 +6,12 @@
 // be dragged/pinched in edit mode; layout persists per name as "x,y,scale".
 #import "DmSwordHUD.h"
 #include <math.h>
+#include <stdint.h>   // uintptr_t (touch identity keys)
 #include <stdio.h>
+#include <stdlib.h>   // getenv (DM_TOUCH_HAPTICS, DM_SAVED_CHOICES)
+#include <string.h>   // strcmp
+
+int front_web_touch(void);   // web_apple.m: an offline HTML page is shown (front_ios.m front_web_attach)
 
 static NSString *const kLayoutKey = @"DmSwordHUDLayout.v1";
 static NSString *const kStick = @"Stick";
@@ -69,7 +74,9 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 @property (nonatomic) UISegmentedControl *stickSeg;
 @property (nonatomic) NSArray<NSNumber *> *stickHome;
 @property (nonatomic) UIImpactFeedbackGenerator *touchFeedback; // press-edge haptic, mirrors DmGamepad classic HUD
+@property (nonatomic) BOOL ignoreSaved; // DM_SAVED_CHOICES=0: defaults for this run, saved HUD choices left alone (as DmGamepad.m)
 - (void)syncEditControls;
+- (NSDictionary *)posSnapshot;
 - (void)cancelEditing;
 - (void)endEditing;
 - (void)resetLayout;
@@ -80,10 +87,12 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         _showDpad = YES;
+        const char *savedChoices = getenv("DM_SAVED_CHOICES");
+        _ignoreSaved = savedChoices && !strcmp(savedChoices, "0");
         NSUserDefaults *ud0 = NSUserDefaults.standardUserDefaults;
-        _hudScale = [ud0 objectForKey:kSizeKey] ? MIN(MAX([ud0 doubleForKey:kSizeKey], 0.6), 1.6) : 1.0;
-        _hudOpacity = [ud0 objectForKey:kOpacityKey] ? MIN(MAX([ud0 doubleForKey:kOpacityKey], 0.25), 1.0) : 1.0;
-        _floatingStick = [ud0 boolForKey:kFloatingKey];
+        _hudScale = !_ignoreSaved && [ud0 objectForKey:kSizeKey] ? MIN(MAX([ud0 doubleForKey:kSizeKey], 0.6), 1.6) : 1.0;
+        _hudOpacity = !_ignoreSaved && [ud0 objectForKey:kOpacityKey] ? MIN(MAX([ud0 doubleForKey:kOpacityKey], 0.25), 1.0) : 1.0;
+        _floatingStick = !_ignoreSaved && [ud0 boolForKey:kFloatingKey];
         _touchButton = [NSMutableDictionary dictionary];
         _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [_touchFeedback prepare];
@@ -111,7 +120,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     [self.pos removeAllObjects];
     for (NSUInteger i = 0; i < kDefCount; i++)
         self.pos[@(kDefs[i].name)] = [NSMutableArray arrayWithArray:@[@(kDefs[i].x), @(kDefs[i].y), @1.0]];
-    NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:kLayoutKey];
+    NSDictionary *saved = self.ignoreSaved ? nil : [NSUserDefaults.standardUserDefaults dictionaryForKey:kLayoutKey];
     for (NSString *name in saved) {
         if (!self.pos[name] || [name isEqualToString:@"Gear"]) continue; // gear stays fixed
         double x, y, s;
@@ -124,6 +133,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     }
 }
 - (void)saveLayout {
+    if (self.ignoreSaved) return;   // this run's layout only; the saved one stays as it was
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     for (NSUInteger i = 0; i < kDefCount; i++) {
         NSString *name = @(kDefs[i].name);
@@ -148,17 +158,19 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     else [ud removeObjectForKey:kFloatingKey];
 }
 - (void)resetLayout {
-    [self releaseAllInputs];   // a held floating stick must not restore its old home over the reset
-    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    [ud removeObjectForKey:kLayoutKey]; [ud removeObjectForKey:kSizeKey];
-    [ud removeObjectForKey:kOpacityKey]; [ud removeObjectForKey:kFloatingKey];
+    [self releaseAllInputs];   // a held floating stick must not restore its old home over the reset; also drops any drag/pinch touch
+    if (!self.ignoreSaved) {
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        [ud removeObjectForKey:kLayoutKey]; [ud removeObjectForKey:kSizeKey];
+        [ud removeObjectForKey:kOpacityKey]; [ud removeObjectForKey:kFloatingKey];
+    }
     self.hudScale = 1.0; self.hudOpacity = 1.0; self.floatingStick = NO;
     [self loadLayout];
     self.dragName = nil; self.selectedName = nil;
     // Reset persists at once and becomes the new Cancel snapshot: Cancel after Reset
     // used to resurrect the pre-reset layout from the edit snapshot.
     if (self.editing)
-        self.editSnapshot = @{@"scale": @1.0, @"opacity": @1.0, @"floating": @NO, @"layout": @{}};
+        self.editSnapshot = @{@"scale": @1.0, @"opacity": @1.0, @"floating": @NO, @"layout": @{}, @"pos": [self posSnapshot]};
     [self syncEditControls];
     [self setNeedsDisplay];
 }
@@ -179,23 +191,47 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
                       MAX(self.bounds.size.width - i.left - i.right, 1),
                       MAX(self.bounds.size.height - i.top - i.bottom, 1));
 }
+- (void)setSeparatedControls:(BOOL)separated {
+    if (_separatedControls == separated) return;
+    _separatedControls = separated;
+    [self releaseAllInputs];   // geometry changes under any held finger
+    [self setNeedsLayout];
+    [self setNeedsDisplay];
+}
 - (CGRect)rectForName:(NSString *)name in:(CGRect)safe {
     const DmHUDDef *def = [self defForName:name];
     NSArray<NSNumber *> *p = self.pos[name];
-    CGFloat d = def->d * p[2].doubleValue * self.hudScale * safe.size.height;
+    // Separated (this view is DmLayout.controls, below the picture): cap the
+    // diameter reference by width as DmGamepad.m's separated unit does
+    // (min(height/430, width/700)), or portrait controls balloon with the
+    // controls rect's height and spill off its sides. Overlay is unchanged.
+    CGFloat ref = safe.size.height;
+    if (self.separatedControls) ref = MIN(ref, safe.size.width * 430.0 / 700.0);
+    CGFloat d = def->d * p[2].doubleValue * self.hudScale * ref;
     CGPoint c = CGPointMake(safe.origin.x + p[0].doubleValue * safe.size.width,
                             safe.origin.y + p[1].doubleValue * safe.size.height);
+    if (self.separatedControls && [name isEqualToString:@"Gear"]) {
+        // Centre on DmGamepad.m's classic menu button in the same rect
+        // (defaultMenuCenter: safe mid-x, 22 separated units down, at
+        // least 14), so the whole gear circle falls through onto its hit
+        // circle instead of only the part near the top of the rect.
+        CGFloat u = MIN(MIN(self.bounds.size.height / 430.0, self.bounds.size.width / 700.0), 1.3);
+        c = CGPointMake(CGRectGetMidX(safe), CGRectGetMinY(safe) + MAX(22 * u, 14));
+    }
     return CGRectMake(c.x - d / 2, c.y - d / 2, d, d);
 }
 
 // Nearest control whose circle (plus a little slop) contains the point,
-// judged by distance relative to radius so a big neighbour never steals a
-// small button's touch. Gear is never picked: its touch falls through to
-// the classic menu button (hitTest), in edit mode too.
+// judged by absolute distance to its centre: among overlapping controls
+// (a custom layout, the big A beside X/Y/B) the one whose centre the
+// finger is nearest wins, where a distance/radius ratio let a big
+// neighbour steal a touch that landed on a small button. Gear is never
+// picked: its touch falls through to the classic menu button (hitTest),
+// in edit mode too.
 - (NSString *)pickAt:(CGPoint)point includeStick:(BOOL)stick {
     CGRect safe = self.safeRect;
     NSString *best = nil;
-    CGFloat bestRatio = CGFLOAT_MAX;
+    CGFloat bestDist = CGFLOAT_MAX;
     for (NSUInteger i = 0; i < kDefCount; i++) {
         NSString *name = @(kDefs[i].name);
         if (![self visible:name] || [name isEqualToString:@"Gear"]) continue;
@@ -207,7 +243,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         // both claim the same point (custom layouts included). In edit
         // mode use the full circle instead: the cap shrank the joystick
         // (D-pad neighbour) so its visible edge could not be grabbed to
-        // drag it; the nearest-ratio test below still disambiguates.
+        // drag it; the nearest-centre test below still disambiguates.
         for (NSUInteger j = 0; !self.editing && j < kDefCount; j++) {
             if (j == i) continue;
             NSString *other = @(kDefs[j].name);
@@ -220,8 +256,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         }
         CGFloat slop = MIN(14, radius * 0.4);
         CGFloat dist = hypot(point.x - CGRectGetMidX(r), point.y - CGRectGetMidY(r));
-        if (dist <= radius + slop && dist / (radius + slop) < bestRatio) {
-            bestRatio = dist / (radius + slop);
+        if (dist <= radius + slop && dist < bestDist) {
+            bestDist = dist;
             best = name;
         }
     }
@@ -488,26 +524,40 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         self.hudScale = [snap[@"scale"] doubleValue];
         self.hudOpacity = [snap[@"opacity"] doubleValue];
         self.floatingStick = [snap[@"floating"] boolValue];
-        NSDictionary *saved = snap[@"layout"];
-        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-        if (saved.count) [ud setObject:saved forKey:kLayoutKey];
-        else [ud removeObjectForKey:kLayoutKey];
-        [ud setDouble:self.hudScale forKey:kSizeKey];
-        [ud setDouble:self.hudOpacity forKey:kOpacityKey];
-        [ud setBool:self.floatingStick forKey:kFloatingKey];
-        [self loadLayout];
+        if (self.ignoreSaved) {
+            // Restore this run's in-memory layout only; saved choices stay untouched.
+            NSDictionary *pos = snap[@"pos"];
+            if (pos) {
+                [self.pos removeAllObjects];
+                for (NSString *name in pos) self.pos[name] = [pos[name] mutableCopy];
+            }
+        } else {
+            NSDictionary *saved = snap[@"layout"];
+            NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+            if (saved.count) [ud setObject:saved forKey:kLayoutKey];
+            else [ud removeObjectForKey:kLayoutKey];
+            [ud setDouble:self.hudScale forKey:kSizeKey];
+            [ud setDouble:self.hudOpacity forKey:kOpacityKey];
+            [ud setBool:self.floatingStick forKey:kFloatingKey];
+            [self loadLayout];
+        }
     }
     self.editing = NO; self.dragName = nil; self.dragTouch = nil; self.pinchName = nil; self.selectedName = nil;
     self.editBar.hidden = YES; self.pinch.enabled = NO;
     [self setNeedsDisplay];
+}
+- (NSDictionary *)posSnapshot {
+    NSMutableDictionary *copy = [NSMutableDictionary dictionary];
+    for (NSString *name in self.pos) copy[name] = [self.pos[name] copy];
+    return copy;
 }
 - (void)beginEditing {
     if (self.editing) return;
     [self releaseAllInputs];
     self.editing = YES;
     self.editSnapshot = @{@"scale": @(self.hudScale), @"opacity": @(self.hudOpacity),
-                          @"floating": @(self.floatingStick),
-                          @"layout": [NSUserDefaults.standardUserDefaults dictionaryForKey:kLayoutKey] ?: @{}};
+                          @"floating": @(self.floatingStick), @"pos": [self posSnapshot],
+                          @"layout": self.ignoreSaved ? @{} : [NSUserDefaults.standardUserDefaults dictionaryForKey:kLayoutKey] ?: @{}};
     if (!self.editBar) [self buildEditBar];
     [self syncEditControls];
     self.editBar.hidden = NO;
@@ -548,6 +598,15 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         [self setNeedsDisplay];
     } else {
         self.pinchName = nil;   // Done saves; Cancel must be able to undo
+        // The holding finger may have drifted while the pinch owned the
+        // control (drags are suppressed meanwhile): rebase the grab on
+        // where that finger is now, or the next move snaps the control
+        // by the drift.
+        if (self.dragTouch && self.dragName) {
+            CGRect r = [self rectForName:self.dragName in:self.safeRect];
+            CGPoint p = [self.dragTouch locationInView:self];
+            self.dragGrab = CGPointMake(CGRectGetMidX(r) - p.x, CGRectGetMidY(r) - p.y);
+        }
         [self setNeedsDisplay];
     }
 }
@@ -707,6 +766,12 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     [self.pressed removeAllObjects];
     [self.touchButton removeAllObjects];
     self.stickTouch = nil; self.cameraTouch = nil; self.knobOffset = CGPointZero;
+    // No edit touch survives a release (reset, layout switch, controls
+    // hidden): a stale dragTouch blocked the next drag until that finger
+    // lifted, and a stale pinchName kept blocking drags / resizing from
+    // the pre-reset scale. Toggling the recognizer cancels a live pinch.
+    self.dragTouch = nil; self.dragName = nil; self.pinchName = nil;
+    if (self.pinch.enabled) { self.pinch.enabled = NO; if (self.editing) self.pinch.enabled = YES; }
     if (self.stickHome) { self.pos[kStick] = [self.stickHome mutableCopy]; self.stickHome = nil; }
     [self.delegate swordHUD:self leftStickX:0 y:0];
     [self.delegate swordHUD:self rightStickX:0 y:0];
@@ -740,6 +805,13 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     CGRect gear = [self rectForName:@"Gear" in:self.safeRect];
     if (hypot(point.x - CGRectGetMidX(gear), point.y - CGRectGetMidY(gear)) <= gear.size.width / 2 + 4)
         return nil;
+    // An offline HTML page is shown under the pad (front_ios.m
+    // front_web_attach): a touch on no HUD control goes through to it
+    // (DmGamepad.m hitTest passes it on in HUD mode), or the page is
+    // unclickable while this HUD is up. Buttons and the stick still
+    // claim their touches; the camera-swipe empty area clicks the page.
+    if (!self.editing && front_web_touch() && ![self pickAt:point includeStick:YES])
+        return nil;
     return [super hitTest:point withEvent:event];
 }
 - (void)layoutSubviews {
@@ -753,7 +825,10 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         CGFloat h = [self.editBar systemLayoutSizeFittingSize:CGSizeMake(w, 0)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
-        CGFloat y = CGRectGetMinY(safe) + MIN(44, MAX(8, safe.size.height - h - 8));
+        CGFloat top = 44;
+        if (self.separatedControls)   // below the gear circle, which sits higher in the controls rect
+            top = MAX(top, CGRectGetMaxY([self rectForName:@"Gear" in:safe]) - CGRectGetMinY(safe) + 8);
+        CGFloat y = CGRectGetMinY(safe) + MIN(top, MAX(8, safe.size.height - h - 8));
         self.editBar.frame = CGRectMake(CGRectGetMidX(safe) - w / 2, y, w, h);
         [self bringSubviewToFront:self.editBar];
     }
