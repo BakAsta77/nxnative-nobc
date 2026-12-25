@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 // Horizon nn::ldn ABI layouts (switchbrew / libnx / ldn_mitm)
@@ -130,6 +131,13 @@ typedef struct {
 
 typedef struct {
     pthread_mutex_t mu;
+    // Serializes whole guest lifecycle operations (init/fini/open/close/create/
+    // destroy/connect/disconnect) against each other: two guest threads racing
+    // e.g. Connect+CloseStation or Destroy+Create must not interleave their
+    // state/thread/socket setup. Never taken by the AP/station/relay-handler
+    // threads (they use mu/relay_mu and the *_joining guards below), and always
+    // taken before mu, never while holding it.
+    pthread_mutex_t life_mu;
     pthread_cond_t cond;
     int state;
     int disconnect_reason;
@@ -141,12 +149,15 @@ typedef struct {
     int accept_filter_count;
     // AP server state (all sockets owned exclusively by ap_thread while ap_running != 0)
     int ap_running, ap_stop, ap_sync_dirty, ap_thread_valid;   // valid until joined, even if the thread exited on its own
+    int ap_joining;   // a stop is in pthread_join with mu released: other stoppers wait on cond, never join twice
     int ap_wake[2];
     pthread_t ap_thread;
     uint8_t ap_reject_mask;
     uint16_t bound_port;   // actual port bound by AP (LDN_PORT in production, ephemeral or configured in tests)
     // Station reader state (sta_fd owned exclusively by sta_thread while sta_running != 0)
     int sta_running, sta_stop, sta_fd;
+    int sta_joining;   // as ap_joining, for the station reader thread
+    uint32_t sta_host_n;   // LAN host the station connected to (Sync host validation); relay uses relay_host_n
     int sta_wake[2];
     pthread_t sta_thread;
     // Relay transport (DM_NETWORK=relay; relay_clients guarded by relay_mu, the rest by mu)
@@ -169,6 +180,7 @@ typedef struct {
 
 static ldn_ctx g_ldn = {
     .mu = PTHREAD_MUTEX_INITIALIZER,
+    .life_mu = PTHREAD_MUTEX_INITIALIZER,
     .relay_mu = PTHREAD_MUTEX_INITIALIZER,
     .cond = PTHREAD_COND_INITIALIZER,
     .ap_wake = {-1, -1},
@@ -176,10 +188,24 @@ static ldn_ctx g_ldn = {
     .sta_wake = {-1, -1},
 };
 
+// Monotonic: every elapsed/deadline comparison in this file (scan windows,
+// handshake timeouts, relay_scan stamps) must survive wall-clock adjustments.
 static uint64_t ldn_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+// ctx->cond keeps the default CLOCK_REALTIME (test contexts pthread_cond_init
+// it themselves), so cond deadlines stay realtime even though ldn_now_ms is
+// monotonic; a wall-clock jump can only stretch/shrink one bounded wait.
+static struct timespec ldn_cond_deadline(int add_ms) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000ull + (uint64_t)tv.tv_usec / 1000ull;
+    struct timespec ts = {.tv_sec = tv.tv_sec + add_ms / 1000,
+                          .tv_nsec = tv.tv_usec * 1000L + (long)(add_ms % 1000) * 1000000L};
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    return ts;
 }
 
 static void ldn_make_mac(uint32_t ip_h, ldn_mac *out) {
@@ -933,9 +959,13 @@ static void *ldn_ap_thread(void *raw) {
             }
         }
 
-        // TCP Accept
+        // TCP Accept: bounded per poll cycle like the UDP scan drain above.
+        // An unbounded loop here let a flooder of ineligible/full-slot
+        // connections starve client traffic, handshake timeouts and ap_stop
+        // forever; leftovers stay queued and are taken next cycle, after
+        // clients and stop have been serviced.
         if (pfds[2].revents & POLLIN) {
-            for (;;) {
+            for (int k = 0; k < 16; k++) {
                 struct sockaddr_in peer = {0};
                 socklen_t plen = sizeof peer;
                 int cfd = accept(tcp_fd, (struct sockaddr *)&peer, &plen);
@@ -1070,6 +1100,14 @@ static void *ldn_sta_thread(void *raw) {
                 ldn_sanitize_netinfo(&next, 0);
                 void *ev = NULL;
                 pthread_mutex_lock(&ctx->mu);
+                // Like relay Sync: only the host we connected to may describe
+                // the group. A Sync naming another host (or impossible node
+                // counts) is dropped, never applied over the live roster.
+                if ((ctx->sta_host_n && next.ldn.nodes[0].ipv4 != ntohl(ctx->sta_host_n)) ||
+                    next.ldn.node_count > next.ldn.node_count_max) {
+                    pthread_mutex_unlock(&ctx->mu);
+                    continue;
+                }
                 int first = ctx->state == LDN_STA;
                 for (int i = 0; i < 8; i++) {
                     int was = first ? 0 : !!ctx->info.ldn.nodes[i].is_connected;
@@ -1139,7 +1177,13 @@ static void ldn_stop_ap_locked(ldn_ctx *ctx) {
         ctx->bound_port = 0;
         return;
     }
+    // Another stopper may already be joining with mu released (guest
+    // lifecycle ops are serialized by life_mu, but the relay handler's
+    // identity teardown reaches here without it): wait for that join to
+    // finish instead of pthread_join-ing the same thread twice.
+    while (ctx->ap_joining) pthread_cond_wait(&ctx->cond, &ctx->mu);
     if (!ctx->ap_thread_valid) { ctx->ap_running = 0; return; }
+    ctx->ap_joining = 1;
     ctx->ap_stop = 1;
     ldn_wake_pipe(ctx->ap_wake[1]);
     pthread_t th = ctx->ap_thread;
@@ -1149,7 +1193,9 @@ static void ldn_stop_ap_locked(ldn_ctx *ctx) {
     pthread_join(th, NULL);   // joined even after a spontaneous exit (ap_running already 0)
     dm_thread_native_wait(0);
     dm_host_mutex_lock(&ctx->mu);
+    ctx->ap_joining = 0;
     ctx->ap_thread_valid = 0;
+    pthread_cond_broadcast(&ctx->cond);   // release any stopper waiting above
     ldn_close_pipe(ctx->ap_wake);
     ctx->ap_stop = 0;
     ctx->ap_sync_dirty = 0;
@@ -1162,9 +1208,12 @@ static void ldn_stop_sta_locked(ldn_ctx *ctx) {
         ctx->relay_sta = 0;
         ctx->sta_running = 0;
         ctx->relay_host_n = 0;
+        ctx->sta_host_n = 0;
         return;
     }
-    if (!ctx->sta_running) return;
+    while (ctx->sta_joining) pthread_cond_wait(&ctx->cond, &ctx->mu);   // as ap_joining: join exactly once
+    if (!ctx->sta_running) { ctx->sta_host_n = 0; return; }
+    ctx->sta_joining = 1;
     ctx->sta_stop = 1;
     ldn_wake_pipe(ctx->sta_wake[1]);
     pthread_t th = ctx->sta_thread;
@@ -1174,13 +1223,35 @@ static void ldn_stop_sta_locked(ldn_ctx *ctx) {
     pthread_join(th, NULL);
     dm_thread_native_wait(0);
     dm_host_mutex_lock(&ctx->mu);
+    ctx->sta_joining = 0;
+    pthread_cond_broadcast(&ctx->cond);
     ldn_close_pipe(ctx->sta_wake);
     ctx->sta_stop = 0;
     ctx->sta_fd = -1;
+    ctx->sta_host_n = 0;
 }
 
 // ---------- Core operations (used by HLE_FORCE hooks and unit tests) ----------
-static Result ldn_init(ldn_ctx *ctx) {
+// Guest lifecycle entry points (defined as wrappers after ldn_disconnect_inner)
+// hold ctx->life_mu for the whole operation; the *_inner bodies below assume
+// it. Without this, concurrent guest calls (Connect vs Connect, Destroy vs
+// Create, CloseStation vs Connect) interleaved across the mu releases inside
+// stop/join and the connect waits, overwriting sta_fd/sta_thread/relay_host_n
+// and losing thread handles. Non-lifecycle calls (Scan, GetNetworkInfo,
+// SetAdvertiseData, ...) and the AP/station/relay-handler threads never take
+// life_mu, so a connect waiting for Sync still receives it.
+static Result ldn_init(ldn_ctx *ctx);
+static void ldn_fini(ldn_ctx *ctx);
+static Result ldn_open_ap(ldn_ctx *ctx);
+static Result ldn_close_ap(ldn_ctx *ctx);
+static Result ldn_open_sta(ldn_ctx *ctx);
+static Result ldn_close_sta(ldn_ctx *ctx);
+static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_seccfg *sec,
+                                 const ldn_secprm *secprm, const ldn_usercfg *user);
+static Result ldn_destroy_network(ldn_ctx *ctx);
+static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg *user, int version);
+static Result ldn_disconnect(ldn_ctx *ctx);
+static Result ldn_init_inner(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (ctx == &g_ldn) dm_net_set_ldn_peers(ldn_global_room_peers);
     if (ctx == &g_ldn && dm_net_relay_enabled()) {
@@ -1205,10 +1276,13 @@ static Result ldn_init(ldn_ctx *ctx) {
     return RES_OK;
 }
 
-static void ldn_fini(ldn_ctx *ctx) {
+static void ldn_fini_inner(ldn_ctx *ctx) {
     uint32_t peers[LDN_MAX_CLIENTS];
-    int npeers = ctx->relay_ap ? ldn_relay_ap_collect_peers(ctx, peers) : 0;
+    int npeers = 0;
+    uint32_t relay_host = 0;
     dm_host_mutex_lock(&ctx->mu);
+    if (ctx->relay_ap) npeers = ldn_relay_ap_collect_peers(ctx, peers);
+    if (ctx->relay_sta) relay_host = ctx->relay_host_n;
     ldn_stop_ap_locked(ctx);
     ldn_stop_sta_locked(ctx);
     ctx->state = LDN_NONE;
@@ -1219,6 +1293,9 @@ static void ldn_fini(ldn_ctx *ctx) {
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
     pthread_mutex_unlock(&ctx->mu);
     ldn_relay_notify_peers(peers, npeers);
+    // A relay station that finalizes without Disconnect otherwise leaves a
+    // ghost node on the host (no TCP EOF to learn from), as in ldn_disconnect.
+    if (relay_host) ldn_relay_notify_peers(&relay_host, 1);
 }
 
 static int ldn_get_state(ldn_ctx *ctx) {
@@ -1228,7 +1305,7 @@ static int ldn_get_state(ldn_ctx *ctx) {
     return st;
 }
 
-static Result ldn_open_ap(ldn_ctx *ctx) {
+static Result ldn_open_ap_inner(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_INIT) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
@@ -1243,15 +1320,16 @@ static Result ldn_open_ap(ldn_ctx *ctx) {
     return RES_OK;
 }
 
-static Result ldn_close_ap(ldn_ctx *ctx) {
+static Result ldn_close_ap_inner(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     uint32_t peers[LDN_MAX_CLIENTS];
-    int npeers = ctx->relay_ap ? ldn_relay_ap_collect_peers(ctx, peers) : 0;
+    int npeers = 0;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP && ctx->state != LDN_AP_CREATED) {
         pthread_mutex_unlock(&ctx->mu);
         return LDN_RES_INVALID_STATE;
     }
+    if (ctx->relay_ap) npeers = ldn_relay_ap_collect_peers(ctx, peers);
     ldn_stop_ap_locked(ctx);
     ctx->state = LDN_INIT;
     memset(&ctx->info, 0, sizeof ctx->info);
@@ -1263,7 +1341,7 @@ static Result ldn_close_ap(ldn_ctx *ctx) {
     return RES_OK;
 }
 
-static Result ldn_open_sta(ldn_ctx *ctx) {
+static Result ldn_open_sta_inner(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_INIT) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
@@ -1275,24 +1353,26 @@ static Result ldn_open_sta(ldn_ctx *ctx) {
     return RES_OK;
 }
 
-static Result ldn_close_sta(ldn_ctx *ctx) {
+static Result ldn_close_sta_inner(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_STA && ctx->state != LDN_STA_CONNECTED) {
         pthread_mutex_unlock(&ctx->mu);
         return LDN_RES_INVALID_STATE;
     }
+    uint32_t relay_host = ctx->relay_sta ? ctx->relay_host_n : 0;
     ldn_stop_sta_locked(ctx);
     ctx->state = LDN_INIT;
     memset(&ctx->info, 0, sizeof ctx->info);
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
     void *ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
+    if (relay_host) ldn_relay_notify_peers(&relay_host, 1);   // no ghost node left on the host
     if (ev) hle_signal_system_event(ev);
     return RES_OK;
 }
 
-static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_seccfg *sec,
+static Result ldn_create_network_inner(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_seccfg *sec,
                                  const ldn_secprm *secprm, const ldn_usercfg *user) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!cfg || !sec || !user) return LDN_RES_INVALID_ARG;
@@ -1321,10 +1401,14 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
             .sin_len = sizeof bind_addr,
             .sin_family = AF_INET,
             .sin_port = htons(want_port),
-            // Internet mode binds the peer-facing address only: INADDR_ANY would expose
-            // the LDN listeners on every interface (cellular/VPN included).
-            .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK)
-                : dm_net_internet_enabled() ? ip_n : htonl(INADDR_ANY),
+            // The TCP listener binds the advertised address only (loopback in
+            // tests, the peer-facing/LAN ip otherwise): INADDR_ANY exposed it
+            // on every interface (cellular/VPN included) to ineligible peers
+            // the accept filter then had to drop. Stations connect to
+            // nodes[0].ipv4 == ip_n, so this loses no legitimate join. The
+            // UDP listener below keeps INADDR_ANY in LAN mode: a socket bound
+            // to the unicast address does not receive broadcast Scan probes.
+            .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : ip_n,
         };
         if (ldn_set_sock_defaults(tcp_fd, 1) || ldn_set_sock_defaults(udp_fd, 0) ||
             setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
@@ -1342,6 +1426,8 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
             return RES_FAIL;
         }
         bind_addr.sin_port = bound.sin_port;
+        if (!ctx->test_loopback && !dm_net_internet_enabled())
+            bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);   // LAN broadcast Scan reception (peer-filtered in the AP thread)
         if (bind(udp_fd, (const struct sockaddr *)&bind_addr, sizeof bind_addr) < 0) {
             close(tcp_fd); close(udp_fd);
             pthread_mutex_unlock(&ctx->mu);
@@ -1441,12 +1527,13 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
     return RES_OK;
 }
 
-static Result ldn_destroy_network(ldn_ctx *ctx) {
+static Result ldn_destroy_network_inner(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     uint32_t peers[LDN_MAX_CLIENTS];
-    int npeers = ctx->relay_ap ? ldn_relay_ap_collect_peers(ctx, peers) : 0;
+    int npeers = 0;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP_CREATED) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
+    if (ctx->relay_ap) npeers = ldn_relay_ap_collect_peers(ctx, peers);
     ldn_stop_ap_locked(ctx);
     ctx->state = LDN_AP;
     memset(&ctx->info, 0, sizeof ctx->info);
@@ -1512,7 +1599,10 @@ static Result ldn_scan_relay(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int
     for (int i = 0; i < ctx->relay_scan_n; i++) ctx->relay_scan[i].at_ms = 0;
     pthread_mutex_unlock(&ctx->mu);
     int probes_sent = 0, send_err = 0;
-    ldn_netinfo found[16];
+    // Heap, not guest stack: 16 * sizeof(ldn_netinfo) is ~18 KB, more than a
+    // small guest thread stack holds (the scan runs on the caller's thread).
+    ldn_netinfo *found = calloc(16, sizeof *found);
+    if (!found) return RES_FAIL;
     int nfound = 0;
     for (;;) {
         uint64_t now = ldn_now_ms();
@@ -1535,6 +1625,7 @@ static Result ldn_scan_relay(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int
     for (int i = 0; i < nfound && written < max; i++)
         if (ldn_filter_matches(ctx, f, &found[i], is_private)) out[written++] = found[i];
     *out_count = written;
+    free(found);
     if (atomic_fetch_add(&ctx->log_scan, 1) < 16)
         LOG("ldn: relay scan%s sent=%d rx=%d matched=%d (flag=0x%x lcid=%016llx scene=%u%s)",
             is_private ? "(private)" : "", probes_sent, nfound, written, f ? f->flag : 0u,
@@ -1570,10 +1661,7 @@ static Result ldn_connect_relay(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_u
     for (int attempt = 0; attempt < 5 && !connected; attempt++) {
         (void)ldn_relay_send_frame(LDN_PKT_CONNECT, &me, sizeof me, host_n, LDN_PORT, LDN_SYNC_PORT);
         dm_host_mutex_lock(&ctx->mu);
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
-        struct timespec ts = {.tv_sec = tv.tv_sec, .tv_nsec = tv.tv_usec * 1000L + 400000000L};
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        struct timespec ts = ldn_cond_deadline(400);
         while (ctx->state == LDN_STA && ctx->relay_sta) {
             dm_thread_native_wait(1);
             int wr = pthread_cond_timedwait(&ctx->cond, &ctx->mu, &ts);
@@ -1586,10 +1674,27 @@ static Result ldn_connect_relay(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_u
     char ip[INET_ADDRSTRLEN];
     if (!connected) {
         dm_host_mutex_lock(&ctx->mu);
-        ldn_stop_sta_locked(ctx);
+        // A Sync landing after the last attempt's wait still counts: without
+        // this recheck the caller got CONNECT_FAILED over a live connection.
+        if (ctx->state == LDN_STA_CONNECTED && ctx->relay_sta && ctx->relay_host_n == host_n)
+            connected = 1;
+        // Only tear down if this attempt still owns the station state: a
+        // host-left/identity teardown may already have cleared it.
+        int ours = !connected && ctx->relay_sta && ctx->relay_host_n == host_n && ctx->state == LDN_STA;
+        if (ours) {
+            ldn_stop_sta_locked(ctx);
+            memset(&ctx->info, 0, sizeof ctx->info);
+            memset(ctx->node_changes, 0, sizeof ctx->node_changes);
+        }
         pthread_mutex_unlock(&ctx->mu);
-        LOG("ldn: relay connect to %s failed (no SyncNetwork)", ldn_ip_str(host_n, ip));
-        return LDN_RES_CONNECT_FAILED;
+        if (!connected) {
+            // The host may have accepted our node before the Sync was lost:
+            // tell it we left, or a ghost node blocks the slot (LAN gets this
+            // from TCP EOF; relay has none). Sent unlocked, x3 like Disconnect.
+            if (ours) ldn_relay_notify_peers(&host_n, 1);
+            LOG("ldn: relay connect to %s failed (no SyncNetwork)", ldn_ip_str(host_n, ip));
+            return LDN_RES_CONNECT_FAILED;
+        }
     }
     dm_host_mutex_lock(&ctx->mu);
     uint8_t ncnt = ctx->info.ldn.node_count, nmax = ctx->info.ldn.node_count_max;
@@ -1635,7 +1740,8 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
     uint64_t start = ldn_now_ms();
     uint64_t next_probe = start;
 
-    ldn_netinfo found[16];
+    ldn_netinfo *found = calloc(16, sizeof *found);   // ~18 KB: heap, not the guest caller's stack (see relay scan)
+    if (!found) { close(fd); return RES_FAIL; }
     int nfound = 0;
     size_t peer_count = 0;
     int probes_sent = 0, send_err = 0;
@@ -1668,6 +1774,11 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
             ldn_netinfo ni;
             memcpy(&ni, body, sizeof ni);
             ldn_sanitize_netinfo(&ni, ntohl(from.sin_addr.s_addr));
+            // Like relay ScanResp: a reply may only advertise its sender as
+            // host. Without this any on-link peer could spoof a room whose
+            // nodes[0] points at a third party we then Connect to.
+            if (ni.ldn.nodes[0].ipv4 != ntohl(from.sin_addr.s_addr) ||
+                ni.ldn.node_count > ni.ldn.node_count_max) continue;
             int dup = 0;
             for (int i = 0; i < nfound; i++) {
                 if (found[i].id.session.high == ni.id.session.high &&
@@ -1678,7 +1789,7 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
                     break;
                 }
             }
-            if (!dup && nfound < (int)(sizeof found / sizeof *found)) found[nfound++] = ni;
+            if (!dup && nfound < 16) found[nfound++] = ni;
         }
     }
     close(fd);
@@ -1700,10 +1811,11 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
                 found[0].common.network_type, found[0].ldn.adv_size);
         }
     }
+    free(found);
     return RES_OK;
 }
 
-static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg *user, int version) {
+static Result ldn_connect_inner(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg *user, int version) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!ni || !user) return LDN_RES_INVALID_ARG;
     if (!ni->ldn.node_count || !ni->ldn.nodes[0].ipv4) return LDN_RES_CONNECT_FAILED;
@@ -1782,6 +1894,7 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
     if (ctx->state != LDN_STA) { close(fd); pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     if (ldn_open_pipe(ctx->sta_wake) < 0) { close(fd); pthread_mutex_unlock(&ctx->mu); return LDN_RES_CONNECT_FAILED; }
     ctx->sta_fd = fd;
+    ctx->sta_host_n = host_n;   // sta thread drops Sync naming any other host
     ctx->sta_stop = 0;
     ctx->disconnect_reason = 0;
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
@@ -1789,15 +1902,14 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
         ldn_close_pipe(ctx->sta_wake);
         close(fd);
         ctx->sta_fd = -1;
+        ctx->sta_host_n = 0;
         pthread_mutex_unlock(&ctx->mu);
         return LDN_RES_CONNECT_FAILED;
     }
     ctx->sta_running = 1;
 
     // Wait up to 2 s for the host's first SyncNetwork
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    struct timespec ts = {.tv_sec = tv.tv_sec + 2, .tv_nsec = tv.tv_usec * 1000L};
+    struct timespec ts = ldn_cond_deadline(2000);
     while (ctx->state == LDN_STA && ctx->sta_fd >= 0) {
         dm_thread_native_wait(1);
         int wr = pthread_cond_timedwait(&ctx->cond, &ctx->mu, &ts);
@@ -1845,7 +1957,7 @@ static Result ldn_connect_private(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn
     return ldn_connect(ctx, &target, user, version);
 }
 
-static Result ldn_disconnect(ldn_ctx *ctx) {
+static Result ldn_disconnect_inner(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_STA_CONNECTED) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
@@ -1862,6 +1974,35 @@ static Result ldn_disconnect(ldn_ctx *ctx) {
             (void)ldn_relay_send_frame(LDN_PKT_RELAY_DISCONNECT, NULL, 0, relay_host, LDN_PORT, LDN_SYNC_PORT);
     if (ev) hle_signal_system_event(ev);
     return RES_OK;
+}
+
+// Lifecycle wrappers: one guest lifecycle operation at a time per context.
+#define LDN_LIFE_WRAP(ret, name, args, call) \
+    static ret name args { \
+        dm_host_mutex_lock(&ctx->life_mu); \
+        ret rc = call; \
+        pthread_mutex_unlock(&ctx->life_mu); \
+        return rc; \
+    }
+LDN_LIFE_WRAP(Result, ldn_init, (ldn_ctx *ctx), ldn_init_inner(ctx))
+LDN_LIFE_WRAP(Result, ldn_open_ap, (ldn_ctx *ctx), ldn_open_ap_inner(ctx))
+LDN_LIFE_WRAP(Result, ldn_close_ap, (ldn_ctx *ctx), ldn_close_ap_inner(ctx))
+LDN_LIFE_WRAP(Result, ldn_open_sta, (ldn_ctx *ctx), ldn_open_sta_inner(ctx))
+LDN_LIFE_WRAP(Result, ldn_close_sta, (ldn_ctx *ctx), ldn_close_sta_inner(ctx))
+LDN_LIFE_WRAP(Result, ldn_create_network,
+              (ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_seccfg *sec,
+               const ldn_secprm *secprm, const ldn_usercfg *user),
+              ldn_create_network_inner(ctx, cfg, sec, secprm, user))
+LDN_LIFE_WRAP(Result, ldn_destroy_network, (ldn_ctx *ctx), ldn_destroy_network_inner(ctx))
+LDN_LIFE_WRAP(Result, ldn_connect,
+              (ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg *user, int version),
+              ldn_connect_inner(ctx, ni, user, version))
+LDN_LIFE_WRAP(Result, ldn_disconnect, (ldn_ctx *ctx), ldn_disconnect_inner(ctx))
+#undef LDN_LIFE_WRAP
+static void ldn_fini(ldn_ctx *ctx) {
+    dm_host_mutex_lock(&ctx->life_mu);
+    ldn_fini_inner(ctx);
+    pthread_mutex_unlock(&ctx->life_mu);
 }
 
 static Result ldn_get_netinfo(ldn_ctx *ctx, ldn_netinfo *out, ldn_node_update *updates, int update_count) {

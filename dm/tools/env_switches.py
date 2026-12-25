@@ -31,6 +31,7 @@ PLAYER_ENV_BLOCK = frozenset({
     'DM_ENV_LAUNCH_KEYS',
     'DM_EXEC_OUT',
     'DM_LAUNCH_PARAM',
+    'DM_LANYWHERE_TOKEN',
     'DM_MSL_DIR',
     'DM_OBSOLETE',
     'DM_OPEN_USERS',

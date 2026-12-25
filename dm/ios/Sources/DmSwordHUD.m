@@ -60,6 +60,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 @property (nonatomic) CGPoint dragGrab; // centre - touch point
 @property (nonatomic) UIView *editBar;
 @property (nonatomic) UIStackView *editBody;
+@property (nonatomic) UIStackView *editSliders; // side by side wide, stacked narrow (layoutSubviews)
+@property (nonatomic) UIStackView *editFoot;    // stick segment + buttons, ditto
 @property (nonatomic) UIButton *editCollapse;
 @property (nonatomic) UIPinchGestureRecognizer *pinch;
 @property (nonatomic) NSString *pinchName;
@@ -234,6 +236,16 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     CGFloat d = def->d * p[2].doubleValue * self.hudScale * ref;
     CGPoint c = CGPointMake(safe.origin.x + p[0].doubleValue * safe.size.width,
                             safe.origin.y + p[1].doubleValue * safe.size.height);
+    // Keep the whole circle inside the safe rect: the stored fractions are
+    // one layout for every orientation, so a centre that fits landscape
+    // can clip in separated/portrait (the big A at x 0.928 hung ~1% of
+    // the width off the right edge there), and a scale-up can push any
+    // edge control out. Dragging already clamps this way; drawing and
+    // picking share this rect, so they stay in agreement. A control
+    // wider than the safe rect is centred instead.
+    CGFloat mx = MIN(d / 2, safe.size.width / 2), my = MIN(d / 2, safe.size.height / 2);
+    c.x = MIN(MAX(c.x, CGRectGetMinX(safe) + mx), CGRectGetMaxX(safe) - mx);
+    c.y = MIN(MAX(c.y, CGRectGetMinY(safe) + my), CGRectGetMaxY(safe) - my);
     return CGRectMake(c.x - d / 2, c.y - d / 2, d, d);
 }
 
@@ -254,12 +266,14 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         if (!stick && [name isEqualToString:kStick]) continue;
         CGRect r = [self rectForName:name in:safe];
         CGFloat radius = r.size.width / 2;
-        // Non-overlapping hit regions in play: cap at half the distance
-        // to the nearest other visible centre, so two buttons can never
-        // both claim the same point (custom layouts included). In edit
+        // Capped hit regions in play: cap the radius at half the distance
+        // to the nearest other visible centre (custom layouts included),
+        // then add slop below -- so the capped cores do not overlap, but
+        // the slop rings can, and the nearest-centre test below is what
+        // finally disambiguates a point two regions both contain. In edit
         // mode use the full circle instead: the cap shrank the joystick
         // (D-pad neighbour) so its visible edge could not be grabbed to
-        // drag it; the nearest-centre test below still disambiguates.
+        // drag it.
         for (NSUInteger j = 0; !self.editing && j < kDefCount; j++) {
             if (j == i) continue;
             NSString *other = @(kDefs[j].name);
@@ -461,6 +475,10 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline]; return l;
     };
     UILabel *title = label(@"Tap a control to select it"); _editTitle = title;
+    title.numberOfLines = 1;
+    title.adjustsFontSizeToFitWidth = YES;   // narrow panel: shrink/truncate the title, never squeeze the chevron out
+    title.minimumScaleFactor = 0.7;
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
     _sizeSlider = [UISlider new]; _sizeSlider.minimumValue = 0.6; _sizeSlider.maximumValue = 1.6;
     _opacitySlider = [UISlider new]; _opacitySlider.minimumValue = 0.25; _opacitySlider.maximumValue = 1.0;
     _sizeValue = label(@"100%"); _opacityValue = label(@"100%");
@@ -500,6 +518,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     _editCollapse = [UIButton buttonWithType:UIButtonTypeSystem];
     [_editCollapse setImage:[UIImage systemImageNamed:@"chevron.up"] forState:UIControlStateNormal];
     _editCollapse.tintColor = UIColor.whiteColor;
+    [_editCollapse setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_editCollapse setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     _editCollapse.accessibilityLabel = @"Collapse editor panel";
     [_editCollapse addAction:[UIAction actionWithHandler:^(UIAction *a) {
         BOOL hide = !w.editBody.hidden;
@@ -514,8 +534,10 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         sliderRow(@"Selected size", _sizeSlider, _sizeValue),
         sliderRow(@"Opacity", _opacitySlider, _opacityValue)]];
     sliders.spacing = 18; sliders.distribution = UIStackViewDistributionFillEqually;
+    _editSliders = sliders;
     UIStackView *foot = [[UIStackView alloc] initWithArrangedSubviews:@[_stickSeg, buttons]];
     foot.spacing = 12; foot.alignment = UIStackViewAlignmentCenter;
+    _editFoot = foot;
     [_stickSeg.widthAnchor constraintGreaterThanOrEqualToConstant:190].active = YES;
     _editBody = [[UIStackView alloc] initWithArrangedSubviews:@[sliders, foot]];
     _editBody.axis = UILayoutConstraintAxisVertical; _editBody.spacing = 6;
@@ -840,7 +862,21 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         // Compact and docked top-centre (below the -/gear/+ row), not
         // centred: the old 560pt centred panel covered the joystick
         // and face buttons, so they could not be dragged at all.
-        CGFloat w = MIN(safe.size.width - 32, 560);
+        CGFloat w = MIN(MAX(safe.size.width - 32, 1), 560);
+        // Narrow (portrait phone): the side-by-side sliders and the
+        // segment+buttons row squeeze to unusable widths (three buttons
+        // in ~150pt), so stack both rows vertically instead. Wide keeps
+        // the approved compact two-row panel exactly as it was.
+        BOOL narrow = w < 480;
+        UILayoutConstraintAxis axis = narrow ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+        if (self.editSliders.axis != axis) {
+            self.editSliders.axis = axis;
+            self.editSliders.spacing = narrow ? 6 : 18;
+        }
+        if (self.editFoot.axis != axis) {
+            self.editFoot.axis = axis;
+            self.editFoot.alignment = narrow ? UIStackViewAlignmentFill : UIStackViewAlignmentCenter;
+        }
         CGFloat h = [self.editBar systemLayoutSizeFittingSize:CGSizeMake(w, 0)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;

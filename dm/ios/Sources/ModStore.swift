@@ -75,16 +75,44 @@ struct ModStore {
         }.sorted { $0.compare($1, options: .literal) == .orderedAscending }
     }
 
-    func load() throws -> ModState {
+    func load() throws -> ModState { try loadRecovering().state }
+
+    /// Load, recovering from a corrupt/unreadable .manager.json instead
+    /// of bricking the Mods sheet (every load threw, so Import stayed
+    /// disabled and there was no way back). The bad file is moved aside
+    /// as .manager.json.corrupt-<id> (kept for inspection, ignored by
+    /// folders()), state resets to the installed mods all switched
+    /// OFF, and that fresh state is written at once so the next load
+    /// does not re-enable everything as "new" mods. The returned
+    /// notice is for the sheet to show once; load() discards it.
+    func loadRecovering() throws -> (state: ModState, notice: String?) {
         let names = try folders()
         var state = ModState()
+        var notice: String? = nil
+        var recovered = false
         if fm.fileExists(atPath: stateURL.path) {
-            state = try JSONDecoder().decode(ModState.self, from: Data(contentsOf: stateURL))
+            do {
+                state = try JSONDecoder().decode(ModState.self, from: Data(contentsOf: stateURL))
+            } catch {
+                recovered = true
+                let backup = root.appendingPathComponent(".manager.json.corrupt-\(UUID().uuidString)")
+                if (try? fm.moveItem(at: stateURL, to: backup)) != nil {
+                    notice = "The mod settings file was corrupt, so it was backed up as \(backup.lastPathComponent) and reset. Installed mods are kept and switched off; turn on the ones you want."
+                } else {
+                    // Could not move it aside: overwriting it with the
+                    // fresh state below still unbricks the sheet.
+                    notice = "The mod settings file was corrupt and has been reset. Installed mods are kept and switched off; turn on the ones you want."
+                }
+                NSLog("mods: recovered from corrupt .manager.json (%@)", error.localizedDescription)
+                state = ModState()
+            }
         }
         let oldOrder = state.order
         var seen = Set<String>()
         state.order = (oldOrder.filter { names.contains($0) } + names).filter { seen.insert($0).inserted }
-        state.enabled = state.order.filter { state.enabled.contains($0) || !oldOrder.contains($0) }
+        // Recovered state stays all-off (above); otherwise mods not in
+        // the saved order are new installs and start enabled.
+        state.enabled = recovered ? [] : state.order.filter { state.enabled.contains($0) || !oldOrder.contains($0) }
         // Presets keep only mods still installed; order follows the preset, then any newer mods after.
         var presetNames = Set<String>()
         state.presetList = state.presetList.filter { presetNames.insert($0.name.lowercased()).inserted }.map { preset in
@@ -95,7 +123,8 @@ struct ModStore {
             p.selection.enabled = p.selection.order.filter { p.selection.enabled.contains($0) }
             return p
         }
-        return state
+        if recovered { try? write(state) }   // persist the reset; failure still returns a usable state
+        return (state, notice)
     }
 
     private func write(_ state: ModState) throws {

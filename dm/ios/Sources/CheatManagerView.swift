@@ -64,9 +64,10 @@ enum SwordCheats {
         UserDefaults.standard.bool(forKey: "launcher.cheat.\(cheat.id)")
     }
 
-    static func setOn(_ cheat: Cheat, _ on: Bool) {
+    @discardableResult
+    static func setOn(_ cheat: Cheat, _ on: Bool) -> Bool {
         UserDefaults.standard.set(on, forKey: "launcher.cheat.\(cheat.id)")
-        apply()
+        return apply()
     }
 
     static var customCheats: [CustomCheat] {
@@ -98,12 +99,13 @@ enum SwordCheats {
         catalogue.contains { isOn($0) } || customCheats.contains { $0.enabled }
     }
 
-    static func allOff() {
+    @discardableResult
+    static func allOff() -> Bool {
         for cheat in catalogue { UserDefaults.standard.set(false, forKey: "launcher.cheat.\(cheat.id)") }
         var custom = customCheats
         for i in custom.indices { custom[i].enabled = false }
         customCheats = custom
-        apply()
+        return apply()
     }
 
     // MARK: - Parsing imported codes
@@ -236,18 +238,6 @@ enum SwordCheats {
             if sections.isEmpty { startSection(cleanName(defaultName, fallback: "Custom Cheat")) }
             sections[sections.count - 1].lines.append(words.joined(separator: " "))
             sections[sections.count - 1].words += words.count
-            // A write outside the heap (region nybble of a 0xxxxxxx store
-            // is not 1) usually patches game code: signed pages on iPhone
-            // refuse it and the engine keeps that cheat off.
-            for word in words where word.hasPrefix("0") && word.count == 8 {
-                let region = word[word.index(word.startIndex, offsetBy: 2)]
-                if region != "1" {
-                    let name = sections[sections.count - 1].name
-                    let note = "\"\(name)\" writes outside the heap (code patch); on iPhone it will probably stay off. Heap codes start 04100000."
-                    if !warnings.contains(note) { warnings.append(note) }
-                    break
-                }
-            }
         }
         if proseLines > 0 {
             warnings.append("\(proseLines) text line\(proseLines == 1 ? "" : "s") ignored (not code).")
@@ -260,14 +250,62 @@ enum SwordCheats {
         for section in filled where section.words > 8192 {
             return .failure(.tooManyWords(section.name))
         }
+        // Warn only on an actual store instruction whose region nybble
+        // is not heap (1): that usually patches game code, which signed
+        // pages on iPhone refuse, so the engine keeps the cheat off.
+        // Walk the instruction stream with the engine's own lengths
+        // (dm/host/hle_cheats.c ins_dec) so operand words — an address
+        // or a value like 000F423F — are never mistaken for a store.
+        for section in filled {
+            let words = section.lines.flatMap { $0.split(separator: " ").map(String.init) }
+            func nybble(_ word: String, _ i: Int) -> Character { word[word.index(word.startIndex, offsetBy: i)] }
+            var i = 0
+            var outsideHeap = false
+            while i < words.count {
+                let w = words[i]
+                let length: Int
+                switch nybble(w, 0) {
+                case "0":   // 0TMR00AA …: store, region M at nybble 2
+                    if nybble(w, 2) != "1" { outsideHeap = true }
+                    length = nybble(w, 1) == "8" ? 4 : 3
+                case "1": length = nybble(w, 1) == "8" ? 4 : 3
+                case "2", "8": length = 1
+                case "3": length = nybble(w, 1) == "0" ? 2 : 1
+                case "4", "6": length = 3
+                case "5", "7": length = 2
+                case "9": length = nybble(w, 5) != "0" ? (nybble(w, 1) == "8" ? 3 : 2) : 1
+                case "A":   // ATSRIOxa: store reg; offset type O (nybble 5) >= 3 names region x (nybble 6)
+                    let o = nybble(w, 5)
+                    if o == "3" || o == "4" || o == "5", nybble(w, 6) != "1" { outsideHeap = true }
+                    length = (o == "2" || o == "4" || o == "5") ? 2 : 1
+                case "C":
+                    switch nybble(w, 1) {
+                    case "0":
+                        let o = nybble(w, 5)
+                        length = (o == "0" || o == "2") ? 2
+                            : o == "4" ? (nybble(w, 2) == "8" ? 3 : 2) : 1
+                    case "4": length = 3
+                    case "1", "2", "3": length = 1
+                    default: length = 0   // unknown: engine refuses it; stop, don't guess
+                    }
+                default: length = 0
+                }
+                guard length > 0 else { break }
+                i += length
+            }
+            if outsideHeap {
+                warnings.append("\"\(section.name)\" writes outside the heap (code patch); on iPhone it will probably stay off. Heap codes start 04100000.")
+            }
+        }
         return .success((filled.map { ParsedCheat(name: $0.name, code: $0.lines.joined(separator: "\n")) }, warnings))
     }
 
     /// Save parsed cheats (switched on), names made unique against the
     /// built-in catalogue and existing custom cheats so the engine's
-    /// .enabled list can tell them apart. Returns how many were saved.
+    /// .enabled list can tell them apart. Returns how many were saved
+    /// and whether apply() wrote them (so the sheet need not rewrite).
     @discardableResult
-    static func addCustom(_ parsed: [ParsedCheat]) -> Int {
+    static func addCustom(_ parsed: [ParsedCheat]) -> (added: Int, applied: Bool) {
         var custom = customCheats
         var taken = Set(catalogue.map(\.name) + custom.map(\.name))
         var added = 0
@@ -285,21 +323,23 @@ enum SwordCheats {
             added += 1
         }
         customCheats = custom
-        apply()
-        return added
+        return (added, apply())
     }
 
-    static func setCustomOn(_ id: UUID, _ on: Bool) {
+    @discardableResult
+    static func setCustomOn(_ id: UUID, _ on: Bool) -> Bool {
         var custom = customCheats
-        guard let i = custom.firstIndex(where: { $0.id == id }) else { return }
+        guard let i = custom.firstIndex(where: { $0.id == id }) else { return apply() }
         custom[i].enabled = on
         customCheats = custom
-        apply()
+        return apply()
     }
 
-    static func deleteCustom(_ id: UUID) {
-        customCheats = customCheats.filter { $0.id != id }
-        apply()
+    @discardableResult
+    static func deleteCustom(_ ids: [UUID]) -> Bool {
+        let drop = Set(ids)
+        customCheats = customCheats.filter { !drop.contains($0.id) }
+        return apply()
     }
 
     /// The in-game menu toggled cheats live in the engine (which rewrote
@@ -334,8 +374,14 @@ enum SwordCheats {
         if customChanged, let custom { customCheats = custom }
     }
 
-    private static var folder: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    /// DM_CHEATS wins when set (env.txt; main.m defaults it to
+    /// Documents/cheats only when env.txt did not set it), so the
+    /// launcher writes where the engine will actually read.
+    static var folder: URL {
+        if let env = getenv("DM_CHEATS"), env[0] != 0 {
+            return URL(fileURLWithPath: String(cString: env), isDirectory: true)
+        }
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("cheats", isDirectory: true)
     }
 
@@ -397,9 +443,13 @@ struct CheatManagerView: View {
     private let cyan = Color(red: 0.35, green: 0.85, blue: 1.0)
     private let panel = Color(red: 0.03, green: 0.10, blue: 0.13).opacity(0.92)
 
-    private func reload() {
+    /// Refresh the sheet. `applied` is the result of the apply() the
+    /// toggle/import/delete already ran; passing it avoids rewriting
+    /// the cheat file a second time for one change. nil (sheet
+    /// appearing) applies once, which also detects a custom file.
+    private func reload(applied: Bool? = nil) {
         custom = SwordCheats.customCheats
-        customFile = !SwordCheats.apply()
+        customFile = !(applied ?? SwordCheats.apply())
         refresh += 1
     }
 
@@ -410,7 +460,7 @@ struct CheatManagerView: View {
             message = error.localizedDescription
             messageIsError = true
         case .success(let (parsed, warnings)):
-            let added = SwordCheats.addCustom(parsed)
+            let (added, applied) = SwordCheats.addCustom(parsed)
             if added == 0 {
                 message = "Custom cheat list is full (\(SwordCheats.maxCustom)). Delete one first."
                 messageIsError = true
@@ -425,7 +475,7 @@ struct CheatManagerView: View {
             }
             message = text
             messageIsError = false
-            reload()
+            reload(applied: applied)
         }
     }
 
@@ -479,10 +529,7 @@ struct CheatManagerView: View {
                     ForEach(SwordCheats.catalogue) { cheat in
                         Toggle(isOn: Binding(
                             get: { _ = refresh; return SwordCheats.isOn(cheat) },
-                            set: { on in
-                                SwordCheats.setOn(cheat, on)
-                                reload()
-                            }
+                            set: { on in reload(applied: SwordCheats.setOn(cheat, on)) }
                         )) {
                             HStack(spacing: 12) {
                                 rowIcon(cheat.id == "money" ? "banknote" : cheat.id == "watts" ? "bolt.fill" : "pills.fill")
@@ -517,10 +564,7 @@ struct CheatManagerView: View {
                     ForEach(custom) { cheat in
                         Toggle(isOn: Binding(
                             get: { cheat.enabled },
-                            set: { on in
-                                SwordCheats.setCustomOn(cheat.id, on)
-                                reload()
-                            }
+                            set: { on in reload(applied: SwordCheats.setCustomOn(cheat.id, on)) }
                         )) {
                             HStack(spacing: 12) {
                                 rowIcon("doc.text.fill")
@@ -536,8 +580,7 @@ struct CheatManagerView: View {
                         .listRowBackground(panel)
                     }
                     .onDelete { offsets in
-                        for i in offsets { SwordCheats.deleteCustom(custom[i].id) }
-                        reload()
+                        reload(applied: SwordCheats.deleteCustom(offsets.map { custom[$0].id }))
                     }
                 } header: {
                     Text("Your Cheats")
@@ -579,15 +622,14 @@ struct CheatManagerView: View {
 
                 if customFile {
                     Section {
-                        Text("A custom cheat file is in Documents/cheats, so these toggles were not written over it.")
+                        Text("A custom cheat file is in \(SwordCheats.folder.lastPathComponent), so these toggles were not written over it.")
                             .foregroundStyle(.secondary)
                             .listRowBackground(panel)
                     }
                 }
                 Section {
                     Button("Turn All Cheats Off", role: .destructive) {
-                        SwordCheats.allOff()
-                        reload()
+                        reload(applied: SwordCheats.allOff())
                     }
                     .disabled(!SwordCheats.anyOn)
                     .frame(minHeight: 44)

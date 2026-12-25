@@ -194,6 +194,11 @@ static _Atomic int g_relay_thread_gen;   // bumped to retire threads from a fail
 static _Atomic uint32_t g_relay_seen[16];   // relay-mode vips heard from: unicast to an unseen vip would be broadcast by the server to the whole room
 static _Atomic(dm_relay_ldn_fn) g_relay_ldn_handler;
 static _Atomic int g_relay_drop_log;
+static _Atomic int g_relay_collision_count;   // own-vip packets seen since the last (re)start: a vip collision in the room
+static _Atomic int g_relay_rerolls;           // bounded vip re-rolls per process (a spoofer must not churn our identity)
+static uint64_t g_relay_last_reroll;          // g_relay_lock only
+static int g_relay_vip_epoch;                 // g_relay_lock only: folded into the vip seed on re-roll
+static void relay_restart(int reroll_vip, int gen, int main_fd);   // plain-relay reconnect / vip re-roll, defined with relay_start_internal
 enum { LW_MAX_PAYLOAD = 1472 };   // LANywhere DATA cap; the relay transport uses the same one-datagram cap
 static int lw_send_data(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, const void *buf, size_t len);   // LANywhere core below
 static uint32_t relay_fnv(const char *s, uint32_t h) {
@@ -222,6 +227,7 @@ static void relay_compute_vip(void) {   // caller holds g_relay_lock
     struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
     uint32_t seed = relay_fnv(getenv("DM_USER"), h ^ (uint32_t)getpid() * 2654435761u ^
                               (uint32_t)t.tv_sec * 40503u ^ (uint32_t)t.tv_nsec);
+    seed ^= (uint32_t)g_relay_vip_epoch * 0x9e3779b9u;   // re-roll after a collision must not re-derive the same vip
     seed ^= seed >> 13; seed *= 0x5bd1e995u; seed ^= seed >> 15;
     unsigned host = 2u + seed % 253u;   // 2..254: never the /24 network (.0) or broadcast (.255) address
     atomic_store_explicit(&g_relay_bcast_n, htonl(0x0a0d0000u | subnet << 8 | 0xffu), memory_order_release);
@@ -388,7 +394,7 @@ static uint16_t relay_alloc_port_locked(void) {   // g_net_lock held; ephemeral,
     }
     return 0;
 }
-static void relay_recv_packet(const uint8_t *pkt, size_t n) {
+static void relay_recv_packet(const uint8_t *pkt, size_t n, int gen, int main_fd) {
     if (n < 1 || pkt[0] != 1) return;   // keepalive/ping need no answer
     const uint8_t *ip = pkt + 1;
     size_t ip_avail = n - 1;
@@ -402,8 +408,14 @@ static void relay_recv_packet(const uint8_t *pkt, size_t n) {
     memcpy(&src_n, ip + 12, 4); memcpy(&dst_n, ip + 16, 4);
     unsigned src_host = ntohl(src_n) & 0xffu;
     if (src_n == (uint32_t)g_relay_vip_n) {   // server excludes the sender, so this is another client with our vip
-        if (atomic_fetch_add(&g_relay_drop_log, 1) < 8)
-            fprintf(stderr, "relay: packet from our own vip (address collision in room? restart to re-roll)\n");
+        int collisions = atomic_fetch_add(&g_relay_collision_count, 1) + 1;
+        if (collisions < 8)
+            fprintf(stderr, "relay: packet from our own vip (address collision in room, %d seen)\n", collisions);
+        // Bounded re-roll: 3 own-vip packets (a colliding peer's scan probes
+        // alone reach that) retire this vip and rejoin with a fresh one;
+        // relay_restart caps re-rolls per process and spaces them out, so a
+        // spoofer sending our vip cannot churn the identity indefinitely.
+        if (collisions == 3 || (collisions > 3 && collisions % 64 == 0)) relay_restart(1, gen, main_fd);   // spaced retries, no per-packet log spam
         return;
     }
     if (!relay_in_subnet(src_n) || !src_host || src_host == 0xffu) {
@@ -438,19 +450,30 @@ static void relay_recv_packet(const uint8_t *pkt, size_t n) {
     }
     relay_deliver_guest(src_n, src_port, dst_n, dst_port, payload, plen);
 }
-typedef struct { int fd; int gen; uint32_t vip_n, bcast_n; uint8_t *buf; } relay_thread_arg;
+typedef struct { int fd; int gen; int main_fd; uint32_t vip_n, bcast_n; uint8_t *buf; } relay_thread_arg;
 static void *relay_recv_thread(void *raw) {
     relay_thread_arg *arg = raw;
-    int fd = arg->fd, gen = arg->gen; uint8_t *buf = arg->buf; free(arg);
+    int fd = arg->fd, gen = arg->gen, main_fd = arg->main_fd; uint8_t *buf = arg->buf; free(arg);
+    int poll_errors = 0;
     while (gen == atomic_load_explicit(&g_relay_thread_gen, memory_order_acquire)) {
         struct pollfd p = {.fd = fd, .events = POLLIN};
         int r = poll(&p, 1, 1000);
         if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            // A persistent poll error used to spin this thread at 100% CPU.
+            // Back off, then retire the socket and reconnect (bounded by
+            // relay_restart's generation/fd guard).
+            if (++poll_errors >= 5) { relay_restart(0, gen, main_fd); break; }
+            poll(NULL, 0, 100);
+            continue;
+        }
+        poll_errors = 0;
         if (r <= 0) continue;
         for (int k = 0; k < 64; k++) {
+            if (gen != atomic_load_explicit(&g_relay_thread_gen, memory_order_acquire)) break;   // retired mid-batch (collision re-roll)
             ssize_t got = recv(fd, buf, 65536, MSG_DONTWAIT);
             if (got < 0) break;   // includes ICMP-refused on a connected UDP socket; keepalive re-registers
-            relay_recv_packet(buf, (size_t)got);
+            relay_recv_packet(buf, (size_t)got, gen, main_fd);
         }
     }
     close(fd); free(buf);
@@ -458,13 +481,24 @@ static void *relay_recv_thread(void *raw) {
 }
 static void *relay_keepalive_thread(void *raw) {
     relay_thread_arg *arg = raw;
-    int fd = arg->fd, gen = arg->gen; uint32_t vip_n = arg->vip_n, bcast_n = arg->bcast_n; free(arg);
+    int fd = arg->fd, gen = arg->gen, main_fd = arg->main_fd;
+    uint32_t vip_n = arg->vip_n, bcast_n = arg->bcast_n; free(arg);
+    int send_failures = 0;
     while (gen == atomic_load_explicit(&g_relay_thread_gen, memory_order_acquire)) {
         uint8_t keepalive = 0;
-        (void)send(fd, &keepalive, 1, MSG_DONTWAIT);
+        ssize_t ka = send(fd, &keepalive, 1, MSG_DONTWAIT);
         // A type-1 broadcast also registers vip->endpoint in the server cache, so unicast replies route back.
         // Port 9 (discard): peers' guest demux drops it (no socket bound there in practice).
-        (void)relay_send_raw(fd, vip_n, bcast_n, 9, 9, "dm-relay", 8);
+        int reg = relay_send_raw(fd, vip_n, bcast_n, 9, 9, "dm-relay", 8);
+        // Plain relay had no reconnect: a dead route/server left this socket
+        // published forever and every later dm_relay_start() reported success.
+        // Three straight iterations with a failed send (~30 s) retire it and
+        // reconnect on a fresh socket (same vip; only a collision re-rolls).
+        // Either send counts: on a connected UDP socket an ICMP refusal
+        // fails exactly one send, so requiring both would never trigger.
+        if (ka < 0 || reg < 0) {
+            if (++send_failures >= 3) { relay_restart(0, gen, main_fd); break; }
+        } else send_failures = 0;
         sleep(10);
     }
     close(fd);
@@ -759,7 +793,9 @@ static int lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
         int code = n ? b[0] : 0;
         fprintf(stderr, "lanywhere: server error %d %.*s\n", code, (int)(n > 1 ? n - 1 : 0), b + 1);
         char join[7];
-        int join_intent = lw_join_code(join);
+        int join_rc = lw_join_code(join);
+        int join_intent = join_rc == 1;
+        int room_invalid = join_rc < 0;   // invalid DM_ROOM: never fall back to CREATE (lw_send_hello errors)
         uint32_t peers[LW_MAX_MEMBERS], old_vip_n = g_relay_vip_n;
         int notify = 0;
         pthread_mutex_lock(&g_lw_lock);
@@ -777,7 +813,8 @@ static int lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
             notify = had_seat || old_vip_n;
             g_lw_token = 0; g_lw_index = -1;
             memset(g_lw_member_vip, 0, sizeof g_lw_member_vip);
-            if (g_lw_was_host || !join_intent) { g_lw_force_create = 1; g_lw_code[0] = 0; }
+            if ((g_lw_was_host || !join_intent) && !room_invalid) { g_lw_force_create = 1; g_lw_code[0] = 0; }
+            else if (room_invalid) { g_lw_force_create = 0; g_lw_code[0] = 0; }
             else { g_lw_force_create = 0; memcpy(g_lw_code, join, 7); }
         } else if (had_seat) {
             // Full/game/cap/rate/update with a live seat: keep token/code/members/vip and
@@ -791,7 +828,7 @@ static int lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
             g_lw_index = -1;
             memset(g_lw_member_vip, 0, sizeof g_lw_member_vip);
             if (join_intent && !g_lw_was_host) { g_lw_force_create = 0; memcpy(g_lw_code, join, 7); }
-            else if (!join_intent) g_lw_force_create = 1;
+            else if (!join_intent && !room_invalid) g_lw_force_create = 1;
             if (code == 6 || code == 7 || code == 8)
                 atomic_store_explicit(&g_lw_retry_wait_ms, 10000, memory_order_release);
         }
@@ -852,17 +889,18 @@ static void lw_nick(char out[32]) {
     if (!nick || !*nick || (nick[0] >= '0' && nick[0] <= '9' && !nick[1])) nick = "Banana";
     memset(out, 0, 32); snprintf(out, 32, "%s", nick);
 }
-static int lw_join_code(char out[7]) {   // 1 = DM_ROOM is a valid 6-char code to JOIN, 0 = CREATE
+// 1 = DM_ROOM is a valid 6-char code to JOIN, 0 = CREATE (unset/"create"),
+// -1 = DM_ROOM is set but invalid. Invalid is an error, never a silent
+// CREATE: a mistyped code used to strand the joiner alone in a fresh room
+// while the host waited in the real one.
+static int lw_join_code(char out[7]) {
     const char *room = getenv("DM_ROOM");
     if (!room || !*room || !strcmp(room, "create") || !strcmp(room, "CREATE")) return 0;
-    if (strlen(room) != 6) {
-        fprintf(stderr, "lanywhere: DM_ROOM \"%s\" is not a 6-letter code, creating a room instead\n", room);
-        return 0;
-    }
+    if (strlen(room) != 6) return -1;
     for (int i = 0; i < 6; i++) {
         char c = room[i];
         if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-        if (!((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '9'))) return 0;
+        if (!((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '9'))) return -1;
         out[i] = c;
     }
     out[6] = 0;
@@ -877,7 +915,7 @@ static int lw_send_hello(void) {   // RESUME if we hold a seat, else CREATE if f
     if (!seeded) {   // launcher pre-created room: seed exactly once, valid or not
         seeded = 1;
         const char *tok = getenv("DM_LANYWHERE_TOKEN"); char join[7];
-        if (tok && *tok && !g_lw_force_create && !g_lw_token && !g_lw_code[0] && lw_join_code(join)) {
+        if (tok && *tok && !g_lw_force_create && !g_lw_token && !g_lw_code[0] && lw_join_code(join) == 1) {
             char *end = NULL; unsigned long v = strtoul(tok, &end, 10);
             if (end && !*end && v >= 1 && v <= 0xfffffffful) {
                 g_lw_token = (uint32_t)v;
@@ -902,13 +940,22 @@ static int lw_send_hello(void) {   // RESUME if we hold a seat, else CREATE if f
         fprintf(stderr, "lanywhere: RESUME room %s\n", code);
         return lw_tcp_send_frame(0x06, body, sizeof body);
     }
+    char join[7];
+    int join_rc = code[0] ? 1 : lw_join_code(join);
+    if (!code[0] && join_rc < 0) {
+        // Error, not CREATE. Returning -1 fails the hello; the supervisor
+        // reconnects with backoff and retries, so fixing DM_ROOM (next
+        // launch) is the only way in -- no room is created meanwhile.
+        fprintf(stderr, "lanywhere: ERROR DM_ROOM \"%.32s\" is not a valid 6-char room code, not creating a room\n",
+                getenv("DM_ROOM") ? getenv("DM_ROOM") : "");
+        return -1;
+    }
     if (force_create) {
         fprintf(stderr, "lanywhere: state=recovering, CREATE fresh room (previous room/seat gone)\n");
         uint8_t body[41]; lw_put64(body, game); memcpy(body + 8, nick, 32); body[40] = 1;
         return lw_tcp_send_frame(0x01, body, sizeof body);
     }
-    char join[7];
-    if (code[0] || lw_join_code(join)) {
+    if (code[0] || join_rc == 1) {
         if (!code[0]) memcpy(code, join, 7);
         uint8_t body[47]; memcpy(body, code, 6); memcpy(body + 6, nick, 32);
         lw_put64(body + 38, game); body[46] = 1;   // features bit0: 10.13.0.0/16 network
@@ -939,16 +986,18 @@ static void lw_expire_resume(uint64_t *resume_deadline) {
     if (!*resume_deadline || net_ms() < *resume_deadline) return;
     *resume_deadline = 0;
     uint32_t peers[LW_MAX_MEMBERS], old_vip_n = g_relay_vip_n;
-    char join[7]; int join_intent = lw_join_code(join);
+    char join[7]; int join_rc = lw_join_code(join); int join_intent = join_rc == 1;
     pthread_mutex_lock(&g_lw_lock);
     memcpy(peers, g_lw_member_vip, sizeof peers);
     g_lw_token = 0; g_lw_index = -1;
     memset(g_lw_member_vip, 0, sizeof g_lw_member_vip);
-    if (g_lw_was_host || !join_intent) { g_lw_force_create = 1; g_lw_code[0] = 0; }
+    if ((g_lw_was_host || !join_intent) && join_rc >= 0) { g_lw_force_create = 1; g_lw_code[0] = 0; }
+    else if (join_rc < 0) { g_lw_force_create = 0; g_lw_code[0] = 0; }
     else { g_lw_force_create = 0; memcpy(g_lw_code, join, 7); }
     lw_gate_close();
     pthread_mutex_unlock(&g_lw_lock);
-    fprintf(stderr, "lanywhere: resume window expired, fresh %s next\n", join_intent ? "JOIN" : "CREATE");
+    fprintf(stderr, "lanywhere: resume window expired, fresh %s next\n",
+            join_rc < 0 ? "hello (DM_ROOM invalid)" : join_intent ? "JOIN" : "CREATE");
     lw_notify_departure(peers, old_vip_n, 1);   // before vip clears, as in the ERROR path
     atomic_store_explicit(&g_relay_vip_n, 0, memory_order_release);
 }
@@ -1030,6 +1079,8 @@ static int lw_resolve(const char *host, const char *port, struct sockaddr_in *ou
         pthread_detach(th);
         *pending = req;
     }
+    // Realtime on purpose: req->cond has the default CLOCK_REALTIME, unlike
+    // the monotonic net_ms() deadlines everywhere else in this file.
     struct timeval tv;
     gettimeofday(&tv, NULL);
     struct timespec deadline = {.tv_sec = tv.tv_sec + budget_ms / 1000,
@@ -1193,6 +1244,54 @@ static int lw_start_internal(void) {
     return g_relay_vip_n ? 0 : -1;   // supervisor started is not joined: no false success before a ROOM assigns the vip
 }
 
+// Retire the plain-relay socket/threads and reconnect via a starter thread.
+// Guarded by generation + published-fd identity under g_relay_lock, so a
+// stale thread from a superseded start can never retire its replacement.
+// reroll_vip additionally ends the LDN identity built on the old vip (the
+// same departure notice a LANywhere seat loss sends) and clears the vip so
+// the starter derives a fresh one; re-rolls are capped and spaced.
+static void relay_restart(int reroll_vip, int gen, int main_fd) {
+    uint32_t old_vip_n = 0;
+    pthread_mutex_lock(&g_relay_lock);
+    if (lw_mode() || gen != atomic_load_explicit(&g_relay_thread_gen, memory_order_acquire) ||
+        g_relay_sock != main_fd) {
+        pthread_mutex_unlock(&g_relay_lock);
+        return;
+    }
+    if (reroll_vip) {
+        uint64_t now = net_ms();
+        if (atomic_load_explicit(&g_relay_rerolls, memory_order_relaxed) >= 3 ||
+            (g_relay_last_reroll && now - g_relay_last_reroll < 20000)) {
+            pthread_mutex_unlock(&g_relay_lock);
+            fprintf(stderr, "relay: vip collision persists but re-roll budget spent, keeping vip\n");
+            return;
+        }
+        atomic_fetch_add_explicit(&g_relay_rerolls, 1, memory_order_relaxed);
+        g_relay_last_reroll = now;
+        old_vip_n = g_relay_vip_n;
+        g_relay_vip_epoch++;
+        for (int i = 0; i < 16; i++) atomic_store_explicit(&g_relay_seen[i], 0, memory_order_relaxed);
+    }
+    atomic_fetch_add_explicit(&g_relay_thread_gen, 1, memory_order_acq_rel);   // retire recv/keepalive threads
+    close(g_relay_sock);
+    g_relay_sock = -1;
+    g_relay_last_try = 0;   // reconnect now, not after the failure throttle
+    atomic_store_explicit(&g_relay_collision_count, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&g_relay_lock);
+    fprintf(stderr, "relay: %s, reconnecting\n", reroll_vip ? "vip collision, re-rolling vip" : "connection lost");
+    if (old_vip_n) lw_deliver_ldn(old_vip_n, 5, NULL, 0);   // before vip clears: LDN tells self from a peer by it
+    if (reroll_vip) {
+        atomic_store_explicit(&g_relay_bcast_n, 0, memory_order_release);
+        atomic_store_explicit(&g_relay_vip_n, 0, memory_order_release);
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, relay_starter_thread, NULL)) {
+        fprintf(stderr, "relay: reconnect starter failed, next socket call retries\n");
+        return;
+    }
+    pthread_detach(th);
+}
+
 static int relay_start_internal(void) {   // no mode check (see dm_relay_send_udp note)
     if (g_net_mode == DM_NET_LANYWHERE) return lw_start_internal();
     pthread_mutex_lock(&g_relay_lock);
@@ -1248,9 +1347,9 @@ static int relay_start_internal(void) {   // no mode check (see dm_relay_send_ud
         if (recv_arg) recv_arg->fd = -1;
         if (keep_arg) keep_arg->fd = -1;
         if (recv_arg && keep_arg && buf) {
-            *recv_arg = (relay_thread_arg){.fd = dup(fd), .gen = gen, .buf = buf};
+            *recv_arg = (relay_thread_arg){.fd = dup(fd), .gen = gen, .main_fd = fd, .buf = buf};
             buf = NULL;   // owned by recv_arg (and its thread, once started)
-            *keep_arg = (relay_thread_arg){.fd = dup(fd), .gen = gen, .vip_n = vip_n, .bcast_n = bcast_n};
+            *keep_arg = (relay_thread_arg){.fd = dup(fd), .gen = gen, .main_fd = fd, .vip_n = vip_n, .bcast_n = bcast_n};
             if (recv_arg->fd >= 0 && keep_arg->fd >= 0) {
                 ok = pthread_create(&th, NULL, relay_recv_thread, recv_arg) == 0;
                 if (ok) { pthread_detach(th); recv_arg = NULL; }
@@ -1273,7 +1372,10 @@ static int relay_start_internal(void) {   // no mode check (see dm_relay_send_ud
     }
     pthread_mutex_lock(&g_relay_lock);
     g_relay_starting = 0;
-    if (fd >= 0) { g_relay_server = server_addr; g_relay_sock = fd; }
+    if (fd >= 0) {
+        g_relay_server = server_addr; g_relay_sock = fd;
+        atomic_store_explicit(&g_relay_collision_count, 0, memory_order_relaxed);
+    }
     pthread_mutex_unlock(&g_relay_lock);
     if (fd < 0) return -1;
     char vip[INET_ADDRSTRLEN], srv[INET_ADDRSTRLEN];
@@ -1691,11 +1793,12 @@ int dm_net_bind(int guest, const void *addr, unsigned len) {
         close(r.fd);
         return err ? net_error(err) : 0;
     }
-    if (dm_net_relay_enabled() && r.type == 1 && a.sin_addr.s_addr && !net_loopback(a.sin_addr.s_addr)) {
-        // TCP is loopback-native only in relay mode; binding the vip means loopback (name
-        // still reports the vip). INADDR_ANY exposed the guest listener on every real
-        // interface, where anyone on the Wi-Fi could connect to it.
-        if (a.sin_addr.s_addr != dm_relay_vip()) { close(r.fd); return net_error(99); }
+    if (dm_net_relay_enabled() && r.type == 1 && !net_loopback(a.sin_addr.s_addr)) {
+        // TCP is loopback-native only in relay mode; binding the vip or
+        // INADDR_ANY means loopback (name still reports the vip for a vip
+        // bind). Binding ANY for real exposed the guest listener on every
+        // real interface, where anyone on the Wi-Fi could connect to it.
+        if (a.sin_addr.s_addr && a.sin_addr.s_addr != dm_relay_vip()) { close(r.fd); return net_error(99); }
         struct sockaddr_in any = a; any.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         int result = bind(r.fd, (struct sockaddr *)&any, sizeof any), err = errno;
         if (!result) {
@@ -1929,7 +2032,7 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
         if (result >= 0) net_addr_out(addr, len, &a);
         return result;
     }
-    int result = -1;
+    int result = -1, dropped = 0;
     for (;;) {
         net_slot *s = net_lock_slot(&r);
         if (!s) break;
@@ -1941,7 +2044,25 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
         int fd = accept(r.fd, (struct sockaddr *)&a, &n), err = errno;
         if (fd >= 0) {
             unsigned index = n == sizeof a && a.sin_family == AF_INET ? net_inbound_interface(fd, a.sin_addr.s_addr) : 0;
-            if (!index || (!dm_net_internet_enabled() && !dm_net_relay_enabled() && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0)) { close(fd); continue; }
+            if (!index || (!dm_net_internet_enabled() && !dm_net_relay_enabled() && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0)) {
+                close(fd);
+                // Bounded drop bursts: a flooder of ineligible connections
+                // must not pin this guest thread in a tight accept loop.
+                // Non-blocking/timeout callers get EAGAIN after one burst;
+                // a blocking caller yields 1 ms (guest core released) per
+                // burst and keeps waiting, as blocking accept must, with
+                // legitimate peers still reached in queue order.
+                if (++dropped >= 16) {
+                    if (child.nonblock || (r.recv_ms >= 0 && net_ms() - start >= (uint64_t)r.recv_ms)) {
+                        net_error(11);   // EAGAIN
+                        break;
+                    }
+                    dm_thread_native_wait(1); poll(NULL, 0, 1); dm_thread_native_wait(0);
+                    dropped = 0;
+                    if (!net_live(&r)) { net_error(9); break; }
+                }
+                continue;
+            }
             child.scope = index; child.conn_addr = a.sin_addr.s_addr; child.conn_port = a.sin_port;
             result = net_register_slot(fd, child);
             if (result >= 0) net_addr_out(addr, len, &a);
@@ -2322,9 +2443,26 @@ long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const
             want = 1;
             continue;
         }
-        result = net_send_lan_locked(r.fd, s, buf, len, hostflags, addr ? &a : NULL, index, broadcast, bcast_if, peers, npeers);
-        int err = errno;
-        pthread_mutex_unlock(&g_net_lock);
+        int err;
+        if (s->type == 2 && s->connection != NET_NATIVE_PEER &&
+            ((addr && broadcast) || (!addr && s->connection == NET_BROADCAST_PEER))) {
+            // Broadcast fanout: snapshot the slot (peers were already
+            // snapshotted unlocked above) and send WITHOUT g_net_lock, so
+            // per-peer sends and interface lookups cannot stall every other
+            // guest socket call. r.fd is a borrowed duplicate, so a
+            // concurrent Close cannot reuse the descriptor under the sends;
+            // its shutdown still reaches the socket and fails them.
+            net_slot snap = *s;
+            uint32_t baddr = addr ? a.sin_addr.s_addr : snap.conn_addr;
+            uint16_t bport = addr ? a.sin_port : snap.conn_port;
+            pthread_mutex_unlock(&g_net_lock);
+            result = net_fanout(r.fd, &snap, buf, len, hostflags, baddr, bport, bcast_if, peers, npeers);
+            err = errno;
+        } else {
+            result = net_send_lan_locked(r.fd, s, buf, len, hostflags, addr ? &a : NULL, index, broadcast, bcast_if, peers, npeers);
+            err = errno;
+            pthread_mutex_unlock(&g_net_lock);
+        }
         if (result >= 0) break;
         if (err != EAGAIN || r.nonblock || (flags & NX_MSG_DONTWAIT)) { result = net_error(net_errno(err)); break; }
         int w = net_wait(&r, POLLOUT, r.send_ms, start);

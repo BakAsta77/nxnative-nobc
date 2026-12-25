@@ -81,6 +81,7 @@
 #define OTHER_MAX 24           // another build's .txt files listed in the menu
 #define CAND_MAX 64            // .txt files scanned in the cheats folder and its Atmosphère tree
 #define VM_STEP_CAP 4000000    // instructions of one cheat in one pass (the reference has none; a runaway loop must never stall a frame)
+#define VM_PASS_STEP_CAP 8000000   // instructions of all cheats in one pass/preview together, skip-walk decodes included: 256 cheats at the per-cheat cap would stall a frame for seconds. Twice the per-cheat cap, so a single runaway still hits its own cap first and is killed, not merely stopped
 #define VW_MAX 8               // program words holding a settable value (a min / max writes it twice, an 8-byte value is two words)
 #define SKIP_MAX 64            // cheats the compiler left out (the meta file's "unresolved" rows), listed for the panel
 #define SRC_MAX 8              // anchored sources (*.cheats.toml) found in the folder
@@ -183,6 +184,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // ---------- the dry run (dm_cheat_preview): what a cheat would write, nothing written ----------
 
+static long g_vm_budget;       // decodes left in this pass/preview (VM_PASS_STEP_CAP, set by cheats_pass / dm_cheat_preview under g_lock)
 static int g_dry;              // a dry run is in progress (under g_lock): writes are described, nothing is turned off
 static char *g_dry_out; static size_t g_dry_cap, g_dry_len; static int g_dry_writes;
 
@@ -298,7 +300,7 @@ static int ins_dec(cheat_t *c, const uint32_t *p, int n, ins_t *o) {
             if ((t = (w >> 24) & 0xF, !width_ok(t))) UNSUP(c, "width");
             o->m = (w >> 20) & 0xF;
             o->t = t; o->r = (w >> 16) & 0xF;
-            if (n < 2) UNSUP(c, "truncated");
+            if (n < 3) UNSUP(c, "truncated");   // the value word is read below: check before touching p[2], not after
             o->rel = ((uint64_t)(w & 0xFF) << 32) | p[1];
             o->len = 3;
             if (o->t == 8) {   // a width-8 value comes in the reference's word order: first dword high, second low
@@ -313,7 +315,7 @@ static int ins_dec(cheat_t *c, const uint32_t *p, int n, ins_t *o) {
             if (o->c < 1 || o->c > 6) UNSUP(c, "condition");   // only the six comparisons run
             o->flags = ((w >> 12) & 0xF) != 0;                 // X, taken as a boolean like the reference does
             o->x = (w >> 8) & 0xF;
-            if (n < 2) UNSUP(c, "truncated");
+            if (n < 3) UNSUP(c, "truncated");   // as opcode 0: p[2] is read below
             o->rel = ((uint64_t)(w & 0xFF) << 32) | p[1];
             o->len = 3;
             if (o->t == 8) {
@@ -711,11 +713,25 @@ static int region_ready(cheat_t *c, int m) {
     return g_main_mod != NULL;   // main is always mapped by the time a cheat file was picked
 }
 
+// Count one decode against the cheat's own cap and the whole pass's budget: 0 counted,
+// 1 the cheat is over VM_STEP_CAP (a runaway: the caller kills it), 2 the pass budget is
+// spent (the caller stops the pass; no cheat is killed for the aggregate). Every decode
+// counts, the skip-walk's included: a loop re-entering a failed conditional over a large
+// block otherwise decoded INS_MAX instructions per counted step, unbounded in practice.
+static int vm_count(long *steps) {
+    if (++*steps > VM_STEP_CAP) return 1;
+    if (--g_vm_budget < 0) return 2;
+    return 0;
+}
+
 // Skipping a failed / finished conditional the reference's way: walk nested begins and ends (each counted once at its
-// decode), and a not-taken if also meets its else at the same depth as the skip's end (the else block is skipped too)
-static int vm_skip(cheat_t *c, const uint32_t *ins, int nins, int *pidx, int *pdepth, int is_if) {
+// decode), and a not-taken if also meets its else at the same depth as the skip's end (the else block is skipped too).
+// Returns 0 skipped, -1 a decode failed, -2 the pass budget ran out mid-walk, -3 the cheat's own cap did
+static int vm_skip(cheat_t *c, const uint32_t *ins, int nins, int *pidx, int *pdepth, int is_if, long *psteps) {
     int desired = *pdepth - 1;
     while (*pdepth > desired && *pidx < nins) {
+        int over = vm_count(psteps);
+        if (over) return over == 1 ? -3 : -2;
         ins_t in;
         int len = ins_dec(c, ins + *pidx, nins - *pidx, &in);
         if (len <= 0) return -1;      // validated before the first pass; keep the walk safe anyway
@@ -759,14 +775,17 @@ static int cond_met(unsigned cond, uint64_t got, uint64_t want) {
 }
 
 // One pass of cheat c; the VM state is whatever the caller reset. Returns -1 when the cheat killed itself (its
-// word-boundary verdicts already marked it broken at load; a skip over a shuffled word could still fail here)
+// word-boundary verdicts already marked it broken at load; a skip over a shuffled word could still fail here),
+// -2 when the pass's instruction budget ran out (the cheat stays on; the caller ends the pass)
 static int vm_run(cheat_t *c) {
     const uint32_t *ins = c->ins; int nins = c->nins;
     int idx = 0, depth = 0;   // like the reference Execute: one instruction pointer, one conditional depth
     long steps = 0;
     memset(g_looptop, 0, sizeof g_looptop);   // loop tops index this cheat's own words (see their declaration); the registers stay
     while (idx < nins) {
-        if (++steps > VM_STEP_CAP) { cheat_kill(c, "over %d instructions in one pass: runaway loop", VM_STEP_CAP); return -1; }
+        int over = vm_count(&steps);
+        if (over == 1) { cheat_kill(c, "over %d instructions in one pass: runaway loop", VM_STEP_CAP); return -1; }
+        if (over) return -2;
         ins_t in;
         int len = ins_dec(c, ins + idx, nins - idx, &in);
         if (len <= 0) { cheat_kill(c, "malformed instruction at word %d (%s)", idx, g_dec_why); return -1; }
@@ -796,7 +815,7 @@ static int vm_run(cheat_t *c) {
                     cheat_read(c, region_base(in.m) + in.rel + (in.flags ? g_reg[in.x] : 0), in.t, &src);
                     met = cond_met(in.c, src & width_mask(in.t), in.val & width_mask(in.t));
                 }
-                if (!met) { idx += len; if (vm_skip(c, ins, nins, &idx, &depth, 1)) return -1; continue; }   // block (else too) skipped
+                if (!met) { idx += len; int sr = vm_skip(c, ins, nins, &idx, &depth, 1, &steps); if (sr == -3) { cheat_kill(c, "over %d instructions in one pass: runaway loop", VM_STEP_CAP); return -1; } if (sr) return sr; continue; }   // block (else too) skipped
             } break;
             case 0xC0: {   // register conditional: reg[s] against memory, a static value or another register, a block like 1's;
                            // a memory operand that cannot be read stays 0 (the reference's zeroed value), the failure counted
@@ -810,7 +829,7 @@ static int vm_run(cheat_t *c) {
                     case 4: want = in.val; break;
                     default: want = g_reg[in.x]; break;
                 }
-                if (!cond_met(in.c, got, want & width_mask(in.t))) { idx += len; if (vm_skip(c, ins, nins, &idx, &depth, 1)) return -1; continue; }
+                if (!cond_met(in.c, got, want & width_mask(in.t))) { idx += len; int sr = vm_skip(c, ins, nins, &idx, &depth, 1, &steps); if (sr == -3) { cheat_kill(c, "over %d instructions in one pass: runaway loop", VM_STEP_CAP); return -1; } if (sr) return sr; continue; }
             } break;
             case 2:   // end / else of a conditional: an else skips its block, a plain end closes the block
                 if (in.flags) {   // an else: skip its block like the reference. An else at depth 0 is mismatched: the
@@ -818,7 +837,7 @@ static int vm_run(cheat_t *c) {
                                   // the depth), which no host can copy; turning that one cheat off for the session is
                                   // the lenient choice, and the one file error the host keeps as a kill
                     if (depth == 0) { cheat_kill(c, "mismatched else at conditional depth 0"); return -1; }
-                    idx += len; if (vm_skip(c, ins, nins, &idx, &depth, 0)) return -1; continue;
+                    idx += len; int sr = vm_skip(c, ins, nins, &idx, &depth, 0, &steps); if (sr == -3) { cheat_kill(c, "over %d instructions in one pass: runaway loop", VM_STEP_CAP); return -1; } if (sr) return sr; continue;
                 }
                 if (depth > 0) depth--;   // a plain end (a no-op at depth 0, the reference's own gracious assumption)
                 break;
@@ -983,16 +1002,21 @@ static void cheats_pass(void) {
     if (!atomic_load(&g_active) || !atomic_load(&g_master)) return;
     if (pthread_mutex_trylock(&g_lock)) return;
     if (!atomic_load(&g_master)) { pthread_mutex_unlock(&g_lock); return; }   // switched off while this pass waited for the lock
-    int fired = 0, ran = 0;
+    int fired = 0, ran = 0, spent = 0;
     g_held = dm_cheats_keys();
+    g_vm_budget = VM_PASS_STEP_CAP;
     memset(g_reg, 0, sizeof g_reg); memset(g_saved, 0, sizeof g_saved);   // the reference's once-per-pass ResetState (the loop tops: per cheat, in vm_run)
-    for (int half = 0; half < 2; half++) for (int i = 0; i < g_ncheat; i++) {
+    for (int half = 0; half < 2 && !spent; half++) for (int i = 0; i < g_ncheat && !spent; i++) {
         cheat_t *c = &g_cheat[i];
         if (!pass_runs(c, half)) continue;
         c->pass_fail = 0;
-        if (c->nd) nd_step(c); else { vm_run(c); ran = 1; }
+        if (c->nd) nd_step(c); else { spent = vm_run(c) == -2; ran = 1; }
         note_settle(c);
         if ((c->once || c->restore_once) && half) { c->on = 0; c->restore_once = 0; fired = 1; }
+    }
+    if (spent) {   // the aggregate cap: later cheats wait for the next pass, none is killed for it
+        static int warned;
+        if (!warned++) LOG("[RED] cheats: over %d instructions in one pass across all cheats, the rest wait for the next pass", VM_PASS_STEP_CAP);
     }
     if (ran) g_keyold = g_held;
     if (fired) states_save();   // the file writes themselves leave on the files queue: the presenting thread never waits for the disk
@@ -1491,7 +1515,7 @@ static void parse_file(const char *path) {
         // (the file fails there) and here makes the line malformed: a 7-digit word is a typo, never prose. A token with
         // a non-hex character is prose: alone it makes the line one to ignore, beside words it makes the line malformed.
         // Every token is classified before the verdict, so a word after a prose token still counts as a word
-        int ngot = 0, prose = 0, oddhex = 0;
+        int ngot = 0, prose = 0, oddhex = 0, oversize = 0;
         const char *badt = "";   // the token that is not a word, named on the [RED] line
         for (char *s2 = NULL, *t = strtok_r(p, " \t\r", &s2); t; t = strtok_r(NULL, " \t\r", &s2)) {
             size_t L = strlen(t), h = 0;
@@ -1505,7 +1529,7 @@ static void parse_file(const char *path) {
                     w = w << 4 | (a >= '0' && a <= '9' ? (unsigned)(a - '0') : (unsigned)(a - 'a' + 10));
                 }
                 if (ngot < INS_MAX) got[ngot++] = w;
-                else { LOG("[RED] cheat \"%s\": line %d has more than %d code words, the rest of the line is ignored", cur->name, ln, INS_MAX); break; }
+                else oversize = 1;   // counted, not stored: the verdict below turns the cheat off whole
             }
         }
         if (!ngot && !prose && !oddhex) continue;   // only whitespace
@@ -1526,7 +1550,17 @@ static void parse_file(const char *path) {
             }
             continue;
         }
-        if (cur->nins + ngot > INS_MAX) { LOG("[RED] cheat \"%s\": over %d code words, skipped", cur->name, INS_MAX); continue; }
+        if (oversize || cur->nins + ngot > INS_MAX) {
+            // Over the program limit the cheat is broken, never truncated-and-run: a partial
+            // program is a fragment of itself (a dropped end leaves its body unconditional,
+            // a dropped middle shifts every loop top), and later lines must not refill it.
+            if (!cur->broken) {
+                cur->broken = 1; snprintf(cur->why, sizeof cur->why, " (over %d code words)", INS_MAX);
+                LOG("[RED] cheat \"%s\": over %d code words at line %d, the cheat stays off", cur->name, INS_MAX, ln);
+            }
+            continue;
+        }
+        if (cur->broken) continue;   // already off (malformed/oversize above): its program is not refilled
         memcpy(cur->ins + cur->nins, got, sizeof(uint32_t) * (size_t)ngot);
         cur->nins += ngot;
     }
@@ -2107,6 +2141,7 @@ int dm_cheat_preview(int i, char *out, size_t cap) {
         static uint64_t keep[256];
         memcpy(keep, g_static, sizeof keep);
         g_held = dm_cheats_keys();
+        g_vm_budget = VM_PASS_STEP_CAP;   // the replay is bounded like a real pass
         memset(g_reg, 0, sizeof g_reg); memset(g_saved, 0, sizeof g_saved);   // the loop tops are reset per cheat by vm_run
         g_dry = 1;
         g_dry_out = NULL;   // the predecessors' run describes nothing (dry_line returns at once) and writes nothing
@@ -2116,7 +2151,7 @@ int dm_cheat_preview(int i, char *out, size_t cap) {
             if (pass_runs(o, half) && !o->nd) vm_run(o);                          // never-decrease keeps its own state: not replayed
         }
         g_dry_out = out; g_dry_len = 0; g_dry_writes = 0;
-        vm_run(c);
+        if (vm_run(c) == -2) dry_line("stops: over %d instructions in one pass across all cheats", VM_PASS_STEP_CAP);
         g_dry = 0;
         memcpy(g_static, keep, sizeof keep);
         if (!g_dry_writes && !g_dry_len) dry_line("writes nothing right now (a condition is not met, or a patch's code is not the original any more)");

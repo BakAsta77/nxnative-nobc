@@ -3,7 +3,7 @@
 //   save  → $DM_SAVE (must be set, pointing to this run's copy of the standard save save_ref; if unset, report a failure and abort)
 //   temp  → $DM_TEMP (default $DM_ROOT/run/platform/temp)
 //   sdmc (any name MountSdCard is given) → $DM_SDCARD (default $DM_ROOT/sdmc, releasable on Unmount)
-// Paths look like "rom:/data/x". FileHandle / DirectoryHandle are 8 bytes passed by value, here they store the host fd (FH_OUT) / DIR*.
+// Paths look like "rom:/data/x". FileHandle / DirectoryHandle are 8 bytes passed by value, here slot+generation pairs into validated tables (FH_OUT / DIR_HANDLE), never raw fds or pointers.
 // Struct layout follows the public Horizon ABI: DirectoryEntry = {char name[0x301], pad[3], s8 type, pad[3], s64 size} (0x310 bytes).
 #include "hle.h"
 #include "account_users.h"
@@ -519,7 +519,7 @@ static struct dirent *dir_next(DIR *d) {
 // The entry-by-entry comparison below calls getxattr on every entry of the parent directory for each path component:
 // Engage's voice bank directories have 38,000 entries, and walking the whole RomFS at boot (9,680 directories) took about 17 s of black screen on the Mac and longer on the phone;
 // in play every audio file Wwise opened also took tens of milliseconds, all while holding the global path lock. Callers all hold PATH_LOCK (like host_path_ex), so the index takes no lock of its own.
-typedef struct { const char *guest, *phys; } name_ent;
+typedef struct { const char *guest, *phys; int link; } name_ent;   // link: the entry is a symlink (path_contained below resolves it)
 typedef struct dir_index { struct dir_index *next; uint64_t hash; char *path; size_t n; name_ent *e; char *pool; } dir_index;
 #define DIR_INDEX_SLOTS 8192
 static dir_index *g_dir_index[DIR_INDEX_SLOTS];
@@ -531,7 +531,7 @@ static const dir_index *dir_index_get(const char *dir) {
     for (dir_index *x = *slot; x; x = x->next) if (x->hash == h && !strcmp(x->path, dir)) return x;
     DIR *d = opendir(dir); if (!d) return NULL;
     // First gather the names into one pool (a physical name is stored separately only when it differs from the guest name), with offsets in off[]; they become pointers once the pool stops growing
-    size_t n = 0, cap = 64, plen = 0, pcap = 4096; size_t (*off)[2] = malloc(cap * sizeof *off); char *pool = malloc(pcap);
+    size_t n = 0, cap = 64, plen = 0, pcap = 4096; size_t (*off)[3] = malloc(cap * sizeof *off); char *pool = malloc(pcap);
     if (!off || !pool) die("directory index allocation failed");
     struct dirent *e; char guest[0x301]; int ok = 1;
     while ((e = dir_next(d))) {
@@ -541,33 +541,46 @@ static const dir_index *dir_index_get(const char *dir) {
         while (plen + gl + pl > pcap) if (!(pool = realloc(pool, pcap *= 2))) die("directory index allocation failed");
         off[n][0] = plen; memcpy(pool + plen, guest, gl); plen += gl;
         off[n][1] = same ? off[n][0] : plen; if (!same) { memcpy(pool + plen, e->d_name, pl); plen += pl; }
+        // d_type is free here; only a filesystem that reports DT_UNKNOWN pays an lstat, once per index build
+        if (e->d_type == DT_LNK) off[n][2] = 1;
+        else if (e->d_type == DT_UNKNOWN) { char p[1280]; struct stat st; snprintf(p, sizeof p, "%s/%s", dir, e->d_name); off[n][2] = !lstat(p, &st) && S_ISLNK(st.st_mode); }
+        else off[n][2] = 0;
         n++;
     }
     if (!e && errno) ok = 0;
     closedir(d);
     if (!ok) { free(off); free(pool); return NULL; }
     dir_index *x = calloc(1, sizeof *x); if (!x || !(x->path = strdup(dir)) || !(x->e = malloc((n ? n : 1) * sizeof *x->e))) die("directory index allocation failed");
-    for (size_t i = 0; i < n; i++) { x->e[i].guest = pool + off[i][0]; x->e[i].phys = pool + off[i][1]; }
+    for (size_t i = 0; i < n; i++) { x->e[i].guest = pool + off[i][0]; x->e[i].phys = pool + off[i][1]; x->e[i].link = (int)off[i][2]; }
     free(off); qsort(x->e, n, sizeof *x->e, name_ent_cmp);
     x->hash = h; x->n = n; x->pool = pool; x->next = *slot; *slot = x;
     return x;
 }
-static int path_component(char *parent, size_t n, const char *name, int create, int immutable) {
+// Appends name's physical entry to parent. *link (caller-zeroed) gains 1 when any component
+// resolved so far is a symlink: the lexical path is then not proof of containment, and the
+// caller must pass the finished path through path_contained before using it.
+static int path_component(char *parent, size_t n, const char *name, int create, int immutable, int *link) {
     if (immutable && !create) {
         const dir_index *x = dir_index_get(parent);
         if (x) {
-            name_ent key = {name, NULL}; const name_ent *hit = bsearch(&key, x->e, x->n, sizeof *x->e, name_ent_cmp);
+            name_ent key = {name, NULL, 0}; const name_ent *hit = bsearch(&key, x->e, x->n, sizeof *x->e, name_ent_cmp);
             if (!hit) { errno = ENOENT; return 0; }
             size_t len = strlen(parent), k = strlen(hit->phys);
             if (len + k + 2 > n) { errno = ENAMETOOLONG; return 0; }
+            if (hit->link) *link = 1;
             parent[len] = '/'; memcpy(parent + len + 1, hit->phys, k + 1); return 1;
         }
     }
     DIR *d = opendir(parent); if (!d) return 0;
-    struct dirent *e; char physical[0x301] = "", guest[0x301];
+    struct dirent *e; char physical[0x301] = "", guest[0x301]; int found_link = 0, found_unknown = 0;
     while ((e = dir_next(d))) {
         if (!guest_name(parent, e->d_name, guest, sizeof guest)) { closedir(d); return 0; }
-        if (!strcmp(guest, name)) { strlcpy(physical, e->d_name, sizeof physical); break; }
+        if (!strcmp(guest, name)) {
+            strlcpy(physical, e->d_name, sizeof physical);
+            found_link = e->d_type == DT_LNK;
+            found_unknown = e->d_type == DT_UNKNOWN;
+            break;
+        }
     }
     if (!e && errno) { int err = errno; closedir(d); errno = err; return 0; }   // not "not found": the name may be in what was not read
     closedir(d);
@@ -583,12 +596,55 @@ static int path_component(char *parent, size_t n, const char *name, int create, 
         }
         if (errno != ENOENT) return 0;
     }
+    if (found_link) *link = 1;
+    else if (found_unknown) {   // no d_type from this filesystem: ask once, for this component only
+        char p[1280]; struct stat st;
+        snprintf(p, sizeof p, "%s/%s", parent, physical);
+        if (!lstat(p, &st) && S_ISLNK(st.st_mode)) *link = 1;
+    }
     size_t len = strlen(parent), k = strlen(physical);
     if (len + k + 2 > n) { errno = ENAMETOOLONG; return 0; }
     parent[len] = '/'; memcpy(parent + len + 1, physical, k + 1); return 1;
 }
+// A resolved path under root, refusing a symlink escape: with no symlink component (link == 0,
+// the common case, known from d_type / the directory index at no extra syscall) the lexical
+// path of plain components under root is already contained. With one, both root and path are
+// canonicalized with realpath -- the root itself may sit under a symlink (iOS /var, the app
+// container), so comparing against the lexical root would refuse every normal save/mod read --
+// and the result must be the root or under it. A not-yet-existing final component (a create)
+// is judged by its parent's canonical path; a dangling symlink itself is refused (ENOENT:
+// opening it could only fail or create its target, possibly outside the mount). ELOOP for an
+// escape, so it reads as a guest error and never poisons a save transaction. Callers hold
+// PATH_LOCK through the operation on the path, so the link cannot be swapped in between.
+static int path_contained(const char *root, char *out, int link) {
+    if (!link) return 1;
+    char *rc = realpath(root, NULL);
+    if (!rc) return 0;
+    char *oc = realpath(out, NULL);
+    if (!oc && (errno == ENOENT || errno == ENOTDIR)) {
+        struct stat st;
+        if (!lstat(out, &st) && S_ISLNK(st.st_mode)) { free(rc); errno = ENOENT; return 0; }   // dangling link
+        char *slash = strrchr(out, '/');
+        if (slash && slash != out) { char saved = *slash; *slash = 0; oc = realpath(out, NULL); *slash = saved; }
+        else oc = realpath(slash ? "/" : ".", NULL);
+    }
+    if (!oc) { int e = errno; free(rc); errno = e; return 0; }
+    size_t cl = strlen(rc);
+    int ok = !strcmp(oc, rc) || (cl == 1 && rc[0] == '/') || (!strncmp(oc, rc, cl) && oc[cl] == '/');
+    if (!ok) {
+        static _Atomic int logged;
+        if (atomic_fetch_add(&logged, 1) < 8) LOG("[RED] fs path %s resolves to %s, outside its mount root %s: refused", out, oc, rc);
+        errno = ELOOP;
+    }
+    int e = errno;
+    free(rc); free(oc);
+    errno = e;   // the caller reads errno: free must not clobber the verdict's
+    return ok;
+}
 static int root_path(const char *root, const char *rest, char *out, size_t n) {
+    if (strlen(root) >= n) { errno = ENAMETOOLONG; return 0; }   // never resolve against a truncated root
     strlcpy(out, root, n);
+    int link = 0;
     while (*rest) {
         while (*rest == '/') rest++;
         if (!*rest) break;
@@ -597,10 +653,10 @@ static int root_path(const char *root, const char *rest, char *out, size_t n) {
         if (k >= sizeof part) { errno = ENAMETOOLONG; return 0; }
         memcpy(part, rest, k); part[k] = 0;
         if (!strcmp(part, "..")) { errno = ENOENT; return 0; }
-        if (strcmp(part, ".") && !path_component(out, n, part, 0, 1)) return 0;   // overlay roots are all RomFS, read-only
+        if (strcmp(part, ".") && !path_component(out, n, part, 0, 1, &link)) return 0;   // overlay roots are all RomFS, read-only
         rest = end;
     }
-    return 1;
+    return path_contained(root, out, link);
 }
 static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n) {
     char *roots = strdup(m->overlay);
@@ -656,7 +712,9 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
         char normed[1024]; const char *rest = normalize_rest(c + 1, normed, sizeof normed);
         if (!rest) return 0;
         if (g_mnt[i].overlay[0] && !create) return rom_overlay_path(&g_mnt[i], rest, out, n);
+        if (strlen(g_mnt[i].dir) >= n) { errno = ENAMETOOLONG; return 0; }
         strlcpy(out, g_mnt[i].dir, n);
+        int link = 0;
         while (*rest) {
             while (*rest == '/') rest++;
             if (!*rest) break;
@@ -666,10 +724,10 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
             memcpy(part, rest, k); part[k] = 0;
             if (!strcmp(part, "..")) { errno = ENOENT; return 0; }
             const char *next = end; while (*next == '/') next++;
-            if (strcmp(part, ".") && !path_component(out, n, part, create && !*next, g_mnt[i].immutable)) return 0;
+            if (strcmp(part, ".") && !path_component(out, n, part, create && !*next, g_mnt[i].immutable, &link)) return 0;
             rest = end;
         }
-        return 1;
+        return path_contained(g_mnt[i].dir, out, link);
     }
     errno = ENOENT; return 0;
 }
@@ -707,13 +765,13 @@ static void save_old_names(const char *from, const char *to) {
         int isdir = S_ISDIR(st.st_mode);
         if (same && !strchr(guest, '\\')) { if (isdir) save_old_names(src, src); continue; }   // nearly every entry: no lookup in a folder that may be large
         strlcpy(dst, to, sizeof dst);
-        int ok = 1;
+        int ok = 1, link = 0;
         for (const char *s = guest; ok && *s; ) {
             while (*s == '\\') s++;
             size_t k = strcspn(s, "\\"); if (!k) break;
             memcpy(part, s, k); part[k] = 0; s += k;
             while (*s == '\\') s++;
-            ok = strcmp(part, ".") && strcmp(part, "..") && path_component(dst, sizeof dst, part, 1, 0);
+            ok = strcmp(part, ".") && strcmp(part, "..") && path_component(dst, sizeof dst, part, 1, 0, &link) && path_contained(to, dst, link);
             if (ok && *s) {   // a folder on the way
                 if (!lstat(dst, &ds)) ok = S_ISDIR(ds.st_mode);
                 else ok = !mkdir(dst, 0755) && !set_guest_name(dst, part);
@@ -759,6 +817,24 @@ static void log_ro_write(const char *path) {
     uint64_t k = atomic_fetch_add(&g_ro_write_logs, 1);
     if (k < 8) LOG("fs write to a read-only mount: %s", path);
     else if (k == 8) LOG("fs write to a read-only mount: %s (suppressing further messages)", path);
+}
+// hp (already resolved from path) is the mount's own root directory: "save:/", "save:.",
+// "save:/sub/.." all land here. Deleting it would take the save working tree (or a whole
+// mount) with it, which no Horizon file system allows its guest; the delete calls refuse
+// it. A symlink alias of the root is not this: rm_tree lstats and refuses a link itself.
+static int hp_is_mount_root(const char *path, const char *hp) {
+    char fwd[1024]; path = fwd_slashes(path, fwd, sizeof fwd);
+    const char *c = strchr(path, ':');
+    if (!c) return 0;
+    size_t hl = strlen(hp);
+    while (hl > 1 && hp[hl - 1] == '/') hl--;
+    for (int i = 0; i < g_nmnt; i++) {
+        if (!mnt_is(&g_mnt[i], path, (size_t)(c - path))) continue;
+        size_t dl = strlen(g_mnt[i].dir);
+        while (dl > 1 && g_mnt[i].dir[dl - 1] == '/') dl--;
+        return hl == dl && !strncmp(hp, g_mnt[i].dir, dl);
+    }
+    return 0;
 }
 // Name resolution shares one lock with create/rename/enumerate, aliases and xattr are published to the guest together.
 #define HP_ACCESS(path, create, mutating) PATH_LOCK(); char hp[1024]; int ro = 0; if (!host_path_ex(path, hp, sizeof hp, &ro, create)) return (mutating) ? save_path_error("path", path) : err_res("path", path)
@@ -2229,7 +2305,10 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     }
     HP_ACCESS(path, 0, mode & (MODE_WRITE | MODE_APPEND));
     if (mode & (MODE_WRITE | MODE_APPEND)) RW();
-    int fd = open(hp, (mode & (MODE_WRITE | MODE_APPEND)) ? ((mode & MODE_READ) ? O_RDWR : O_WRONLY) : O_RDONLY);
+    // Append mode is honored, not folded into plain write: O_APPEND here, and WriteFile
+    // writes at the end whatever offset it was given (below)
+    int fd = open(hp, ((mode & (MODE_WRITE | MODE_APPEND)) ? ((mode & MODE_READ) ? O_RDWR : O_WRONLY) : O_RDONLY)
+                      | ((mode & MODE_APPEND) ? O_APPEND : 0));
     if (fd < 0) return mode & (MODE_WRITE | MODE_APPEND) ? save_path_error("open", path) : err_res("open", hp);
     struct stat st; fstat(fd, &st);
     if (S_ISDIR(st.st_mode)) { close(fd); return RES_PATH_NOT_FOUND; }
@@ -2388,12 +2467,17 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
         if (g_save_kill_n && n == g_save_kill_n) { LOG("DM_TEST_KILL_AT: save write #%d, calling _exit (simulates being killed mid-write)", n); _exit(9); }
         if (g_save_fail_n && n == g_save_fail_n) { LOG("DM_TEST_FS_FAIL: save write #%d returns failure errno=%d", n, g_save_fail_e); errno = g_save_fail_e; save_poison_txn(txn, g_save_fail_e); return err_res("pwrite (injected)", "fd"); }
     }
+    int append = (snap.mode & MODE_APPEND) != 0;
     while (put < sz) {
         uint64_t room = (uint64_t)(INT64_MAX - off) - put;   // chunk so off + put never overflows int64
         size_t want = sz - put;
-        if ((uint64_t)want > room) want = (size_t)room;
+        if (!append && (uint64_t)want > room) want = (size_t)room;
         if (!want) { errno = EFBIG; return err_res("pwrite", "fd"); }
-        ssize_t r = pwrite(fd, (const uint8_t *)buf + put, want, off + (int64_t)put);
+        // Append: write(2) on the O_APPEND descriptor lands at the end whatever off says
+        // (pwrite's offset would override it); the duplicated descriptor shares the file
+        // offset, which nothing else here uses (reads/writes are pread/pwrite)
+        ssize_t r = append ? write(fd, (const uint8_t *)buf + put, want)
+                           : pwrite(fd, (const uint8_t *)buf + put, want, off + (int64_t)put);
         if (r < 0) { if (errno == EINTR) continue; if (txn >= 0 && !fs_guest_error(errno)) save_poison_txn(txn, errno); return err_res("pwrite", "fd"); }
         if (r == 0) { errno = ENOSPC; if (txn >= 0) save_poison_txn(txn, ENOSPC); return err_res("pwrite (wrote 0 bytes)", "fd"); }   // This used to loop forever here
         put += r;
@@ -2506,9 +2590,12 @@ static int rm_tree(const char *p) {
 }
 HLE_FORCE("_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", "fsp-srv → recursive delete (only inside writable mounts)", Result, h_fs_DeleteDirRec, const char *path) { dm_thread_service_request();
     SDK_PATH(path, "_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", Result (*)(const char *), path);
-    HP_ACCESS(path, 0, 1); RW(); return rm_tree(hp) ? save_path_error("rmtree", path) : RES_OK;
+    HP_ACCESS(path, 0, 1); RW();
+    if (hp_is_mount_root(path, hp)) { LOG("[RED] fs DeleteDirectoryRecursively %s: the mount root itself, refused", path); return RES_FAIL; }
+    return rm_tree(hp) ? save_path_error("rmtree", path) : RES_OK;
 }
-// empty a directory and keep the directory itself (13 Sentinels)
+// empty a directory and keep the directory itself (13 Sentinels); the mount root may be
+// cleaned this way (the directory survives), unlike the delete calls above/below
 HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively deletes the directory's contents and keeps the directory (only inside writable mounts)", Result, h_fs_CleanDirRec, const char *path) { dm_thread_service_request();
     SDK_PATH(path, "_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", Result (*)(const char *), path);
     HP_ACCESS(path, 0, 1); RW();
@@ -2533,10 +2620,14 @@ HLE_FORCE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", "fsp-srv global read cache;
 // SDK 11 (Metroid Dread): delete an empty directory
 HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory must be empty)", Result, h_fs_DeleteDir, const char *path) { dm_thread_service_request();
     SDK_PATH(path, "_ZN2nn2fs15DeleteDirectoryEPKc", Result (*)(const char *), path);
-    HP_ACCESS(path, 0, 1); RW(); return rmdir(hp) ? save_path_error("rmdir", path) : RES_OK;
+    HP_ACCESS(path, 0, 1); RW();
+    if (hp_is_mount_root(path, hp)) { LOG("[RED] fs DeleteDirectory %s: the mount root itself, refused", path); return RES_FAIL; }
+    return rmdir(hp) ? save_path_error("rmdir", path) : RES_OK;
 }
 static Result rename_entry(const char *from, const char *to) {
-    HP_ACCESS(from, 0, 1); RW(); char hp2[1024];
+    HP_ACCESS(from, 0, 1); RW();
+    if (hp_is_mount_root(from, hp)) { LOG("[RED] fs rename %s: the mount root itself, refused", from); return RES_FAIL; }
+    char hp2[1024];
     if (!host_path_ex(to, hp2, sizeof hp2, NULL, 1)) return save_path_error("rename path", to);
     if (!access(hp2, F_OK)) return RES_PATH_EXISTS;
     if (errno != ENOENT && errno != ENOTDIR) return save_path_error("rename probe", to);
@@ -2577,26 +2668,38 @@ typedef struct {
     const char **snap_sorted;
     int mode;
 } dirh_t;
-// Live-directory registry, guarded by g_path_lock: a directory handle is a raw
-// pointer, so it is only ever dereferenced after proving membership here. A
-// double-close, a forged handle, or a close racing a read on another thread
-// (readers hold g_path_lock) can no longer free memory still in use.
+// Live-directory registry, guarded by g_path_lock. The guest handle is a slot+generation
+// pair (tag bit 60, generation bits 17..59, slot bits 4..16; shifted left 4 so it stays
+// 16-byte aligned like the DirectoryAccessor pointer Horizon hands out, as FH_OUT does for
+// files), never the dirh_t pointer itself: a stale handle whose slot was closed and reused
+// for another directory carries the old generation and finds nothing, where the raw pointer
+// could be recycled by malloc for the new directory and the stale handle would silently
+// read/close that one (ABA). A double-close, a forged handle, or a close racing a read on
+// another thread (readers hold g_path_lock) can likewise free nothing still in use.
 #define MAX_DIR_HANDLES 8192
-static dirh_t *g_dirs[MAX_DIR_HANDLES];
-static int dir_register_locked(dirh_t *h) {   // g_path_lock held
-    for (int i = 0; i < MAX_DIR_HANDLES; i++)
-        if (!g_dirs[i]) { g_dirs[i] = h; return 1; }
+#define DIR_HANDLE(slot, gen) (((1ull << 56) | (((uint64_t)(gen) & 0x7ffffffffffull) << 13) | ((uint64_t)(slot) & 0x1fffu)) << 4)
+static struct { dirh_t *h; uint64_t gen; } g_dirs[MAX_DIR_HANDLES];
+static uint64_t dir_register_locked(dirh_t *h) {   // g_path_lock held; the guest handle, or 0 when full
+    for (int i = 0; i < MAX_DIR_HANDLES; i++) {
+        if (g_dirs[i].h) continue;
+        uint64_t gen = (g_dirs[i].gen + 1) & 0x7ffffffffffull;
+        if (!gen) gen = 1;
+        g_dirs[i].h = h; g_dirs[i].gen = gen;
+        return DIR_HANDLE(i, gen);
+    }
     return 0;
 }
-static int dir_live_locked(uint64_t hh) {   // g_path_lock held; compares values only, never dereferences hh
-    for (int i = 0; i < MAX_DIR_HANDLES; i++)
-        if ((uint64_t)g_dirs[i] == hh) return 1;
-    return 0;
+static dirh_t *dir_lookup_locked(uint64_t hh) {   // g_path_lock held; the live entry, or NULL
+    uint64_t raw = hh >> 4;
+    if ((raw >> 56) != 1 || (hh & 0xf)) return NULL;
+    int slot = (int)(raw & 0x1fffu);
+    uint64_t gen = (raw >> 13) & 0x7ffffffffffull;
+    return g_dirs[slot].h && g_dirs[slot].gen == gen ? g_dirs[slot].h : NULL;
 }
-static int dir_unregister_locked(uint64_t hh) {   // g_path_lock held
-    for (int i = 0; i < MAX_DIR_HANDLES; i++)
-        if ((uint64_t)g_dirs[i] == hh) { g_dirs[i] = NULL; return 1; }
-    return 0;
+static dirh_t *dir_unregister_locked(uint64_t hh) {   // g_path_lock held; the entry to free, or NULL
+    dirh_t *h = dir_lookup_locked(hh);
+    if (h) g_dirs[(hh >> 4) & 0x1fffu].h = NULL;   // gen kept: the next register bumps it, so this handle stays stale
+    return h;
 }
 static int cstr_ptr_cmp(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
@@ -2725,9 +2828,9 @@ HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → o
         h->img = m; h->img_first = x->a; h->img_count = x->b; h->mode = mode; strlcpy(h->path, open_path, sizeof h->path);
         {
             PATH_LOCK();
-            if (!dir_register_locked(h)) { free(h); errno = EMFILE; return err_res("opendir", path); }
+            if (!(*out = dir_register_locked(h))) { free(h); errno = EMFILE; return err_res("opendir", path); }
         }
-        *out = (uint64_t)h; return RES_OK;
+        return RES_OK;
     }
     HP(open_path); DIR *d = opendir(hp);
     if (!d) return err_res("opendir", hp);
@@ -2739,19 +2842,20 @@ HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → o
         closedir(d); h->d = NULL;
         break;
     }
-    if (!dir_register_locked(h)) {   // HP still holds g_path_lock here
+    if (!(*out = dir_register_locked(h))) {   // HP still holds g_path_lock here
         if (h->d) closedir(h->d);
         free(h->snap_sorted); free(h->snap); free(h);
         errno = EMFILE; return err_res("opendir", hp);
     }
-    *out = (uint64_t)h; return RES_OK;
+    return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", "fsp-srv → readdir(3)", Result, h_fs_ReadDirectory, int64_t *count, DirectoryEntry *ents, uint64_t hh, int64_t max) { dm_thread_service_request();
     SDK_HANDLE(hh, "_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", Result (*)(int64_t *, DirectoryEntry *, uint64_t, int64_t), RES_FAIL, count, ents, hh, max);
     if (!hh) { *count = 0; return RES_FAIL; }
     PATH_LOCK();
-    if (!dir_live_locked(hh)) { *count = 0; return RES_FAIL; }
-    dirh_t *h = (dirh_t *)hh; int64_t n = 0; struct dirent *e;
+    dirh_t *h = dir_lookup_locked(hh);
+    if (!h) { *count = 0; return RES_FAIL; }
+    int64_t n = 0; struct dirent *e;
     if (!h->d) {
         while (n < max && h->psnap < h->nsnap) {
             DirectoryEntry *src = &h->snap[h->psnap++];
@@ -2791,9 +2895,10 @@ HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → close
         return;
     }
     if (!hh) return;   // the game also closes after a failed open (handle 0): nothing to do in the original either
-    PATH_LOCK();   // readers hold this lock, so unregister+free cannot race a read; a double/forged close finds nothing and frees nothing
-    if (!dir_unregister_locked(hh)) return;
-    dirh_t *h = (dirh_t *)hh; if (h->d) closedir(h->d); free(h->snap_sorted); free(h->snap); free(h);
+    PATH_LOCK();   // readers hold this lock, so unregister+free cannot race a read; a double/forged/stale close finds nothing and frees nothing
+    dirh_t *h = dir_unregister_locked(hh);
+    if (!h) return;
+    if (h->d) closedir(h->d); free(h->snap_sorted); free(h->snap); free(h);
 }
 
 // ---------- Overloads from newer SDKs (SDK 16: MountRom without a cache, ReadFile without the bytes-read output / with read options, directory entry count) ----------
@@ -2841,8 +2946,9 @@ HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE", "fsp-sr
 HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv; directory entry count (filtered by the mode given at open, read position untouched)", Result, h_fs_DirCount, int64_t *out, uint64_t hh) { dm_thread_service_request();
     SDK_HANDLE(hh, "_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", Result (*)(int64_t *, uint64_t), RES_FAIL, out, hh);
     PATH_LOCK();
-    if (!hh || !dir_live_locked(hh)) return RES_FAIL;
-    dirh_t *h = (dirh_t *)hh; int64_t n = 0;
+    dirh_t *h = hh ? dir_lookup_locked(hh) : NULL;
+    if (!h) return RES_FAIL;
+    int64_t n = 0;
     if (!h->d) {
         int want = h->mode & (DIRMODE_DIR | DIRMODE_FILE);
         if (want) {

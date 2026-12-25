@@ -8,7 +8,6 @@ import UniformTypeIdentifiers
 struct ModManagerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var state = ModState()
-    @State private var loaded = false
     @State private var picking = false
     @State private var busy = false
     @State private var notice: String?
@@ -238,7 +237,11 @@ struct ModManagerView: View {
             }
             .scrollContentBackground(.hidden)
             .background(sheetBackground)
-            .disabled(busy || !loaded)
+            // Only busy disables the sheet: a failed load must not
+            // brick Import (the way back from a corrupt state file).
+            // With no loaded state the toggles/presets are empty and
+            // their actions stay disabled by their own conditions.
+            .disabled(busy)
             .navigationTitle("Game Mods")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -288,8 +291,11 @@ struct ModManagerView: View {
     }
 
     private func reload() {
-        do { state = try store.load(); loaded = true }
-        catch { loaded = false; notice = error.localizedDescription }
+        do {
+            let result = try store.loadRecovering()
+            state = result.state
+            if let recovery = result.notice, notice == nil { notice = recovery }
+        } catch { notice = error.localizedDescription }
     }
 
     private func run(_ action: () throws -> Void) {

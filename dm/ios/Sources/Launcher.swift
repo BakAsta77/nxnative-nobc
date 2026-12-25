@@ -80,8 +80,17 @@ private final class LauncherGIFView: UIImageView {
         super.init(frame: frame)
         contentMode = .scaleAspectFill
         clipsToBounds = true
+        backgroundColor = .clear
         isUserInteractionEnabled = false
         accessibilityElementsHidden = true
+    }
+    // No intrinsic size: the 720x405 frame must never size this view.
+    // SwiftUI gives it the full screen (heroBackground), and aspect-fill
+    // crops the art to that frame; an intrinsic size let the layout
+    // settle on the art's own size / the safe area, leaving black bars
+    // at the sides in landscape.
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -130,10 +139,20 @@ private final class LauncherGIFView: UIImageView {
         generation += 1
         let gen = generation
         decodeQueue.async { [weak self] in
+            // A failed load must not stick: clear `loading` (for this
+            // generation) so the next refresh() — animation toggle,
+            // view reappearing — retries instead of showing the wash
+            // for the rest of the session.
+            func fail() {
+                DispatchQueue.main.async {
+                    guard let self, self.generation == gen else { return }
+                    self.loading = false
+                }
+            }
             guard let data = LauncherGIFData.data,
-                  let src = CGImageSourceCreateWithData(data as CFData, nil) else { return }
+                  let src = CGImageSourceCreateWithData(data as CFData, nil) else { fail(); return }
             let count = CGImageSourceGetCount(src)
-            guard count > 0 else { return }
+            guard count > 0 else { fail(); return }
             var delays: [TimeInterval] = []
             delays.reserveCapacity(count)
             for i in 0..<count {
@@ -152,7 +171,7 @@ private final class LauncherGIFView: UIImageView {
                 self.source = src
                 self.delays = delays
                 self.index = 0
-                if let first { self.image = first }
+                if let first { self.image = first } else { self.showFrame(0) }
                 self.refresh()
             }
         }
@@ -517,7 +536,14 @@ private struct RoomCodeRow: View {
             // CREATE frame: u16le len | 0x01 | u64le game=0 | nick[32] | feat=1
             var frame: [UInt8] = [42, 0, 0x01] + [UInt8](repeating: 0, count: 8)
             var nick = [UInt8](repeating: 0, count: 32)
-            for (i, b) in "Banana".utf8.enumerated() { nick[i] = b }
+            // Same nick the backend JOIN/CREATE uses (hle_net_backend.c
+            // lw_nick): DM_LANYWHERE_NICK, else a non-numeric DM_USER
+            // (a bare slot digit is not a name), else Banana.
+            var name = getenv("DM_LANYWHERE_NICK").map { String(cString: $0) } ?? ""
+            if name.isEmpty { name = getenv("DM_USER").map { String(cString: $0) } ?? "" }
+            if name.isEmpty || (name.count == 1 && name.first!.isNumber) { name = "Banana" }
+            while name.utf8.count > 31 { name.removeLast() }   // nick[32], NUL-padded; never split a scalar
+            for (i, b) in name.utf8.enumerated() { nick[i] = b }
             frame += nick + [1]
             var sent = 0
             while sent < frame.count {
@@ -640,7 +666,9 @@ private struct RoomCodeRow: View {
                             // if they switch back in time).
                             guard mode == "host", !(wasEnabled && !enabled) else { return }
                             hostCode = code; createFailed = code == nil; hostExpired = false
-                            if code != nil { enabled = true }
+                            // No auto-enable: Generate is disabled while
+                            // the room is OFF, so reaching here means the
+                            // player already turned it on themselves.
                         }
                     } label: {
                         HStack(spacing: 6) {
@@ -654,8 +682,11 @@ private struct RoomCodeRow: View {
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.secondary.opacity(0.6), lineWidth: 1))
                     }
                     .buttonStyle(LauncherPressStyle())
-                    .disabled(fixedByEnv || creating)
-                    .opacity(fixedByEnv || creating ? 0.5 : 1)
+                    // Disabled while OFF (like Host|Join and the code
+                    // field): generating must not silently turn the
+                    // room on. The subtitle says to turn it on first.
+                    .disabled(fixedByEnv || creating || !enabled)
+                    .opacity(fixedByEnv || creating || !enabled ? 0.5 : 1)
                 } else {
                     TextField("CODE", text: $code,
                               prompt: Text("6-LETTER CODE").foregroundStyle(Color.white.opacity(0.35)))
@@ -885,16 +916,27 @@ private struct LauncherView: View {
         ZStack {
             LinearGradient(colors: [theme.washTop, theme.washBottom],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             if theme.heroArt {
                 // Full-bleed animated GIF background, dimmed on Settings so
                 // rows stay readable; scrims below keep text legible.
+                // NOT .frame(width: size.width, …): `size` is the
+                // GeometryReader's safe-area size, so pinning the GIF to
+                // it left black bars outside the safe area (left/right
+                // in landscape, by the notch/home indicator). Flexible
+                // frame + ignoresSafeArea on the GIF itself makes the
+                // aspect-fill art cover the whole screen in both
+                // orientations, clipped, with no bars.
                 LauncherGIFBackground(animated: animationOn && !reduceMotion)
-                    .frame(width: size.width, height: size.height)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
+                    .clipped()
                     .opacity(tab == "settings" ? 0.16 : 0.78)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                 LinearGradient(colors: [theme.washBottom.opacity(0.88), theme.washBottom.opacity(0.35), .clear],
                                startPoint: .leading, endPoint: .trailing)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
                 Circle()
                     .fill(RadialGradient(colors: [theme.secondary.opacity(0.30),
@@ -914,8 +956,11 @@ private struct LauncherView: View {
                 .init(color: .black.opacity(0.18), location: 0.62),
                 .init(color: .black.opacity(0.72), location: 1),
             ], startPoint: .top, endPoint: .bottom)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
+        .clipped()
         .onAppear { startHeroAnimation() }
         .onChange(of: animationOn) { _, on in
             UserDefaults.standard.set(on, forKey: "launcher.DM_LAUNCHER_ANIMATION")
@@ -1147,10 +1192,11 @@ private struct LauncherView: View {
         }
     }
 
-    /// Multiplayer card: turn the Online Room on (unless env.txt fixed it)
-    /// and open its sheet, instead of only highlighting the card.
+    /// Multiplayer card: open its sheet only. Opening must not
+    /// force-enable the Online Room — the toggle inside the sheet (or
+    /// the inline panel) is the player's explicit choice, and Play
+    /// with the room on but no code blocks with an alert.
     private func openMultiplayer() {
-        if !m.fixed.contains("DM_ROOM") && !m.fixed.contains("DM_NETWORK") { roomEnabled = true }
         showingMultiplayer = true
     }
 
