@@ -46,15 +46,18 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 // all game reads and writes happen in the working directory; Commit = clonefile(work → <commit>.new), then renamex_np(RENAME_SWAP) swaps it atomically with commit, then the swapped-out old version is deleted.
 // Killed at any moment, commit is either the old version or the new version, never half-written / a mix of old and new; the next mount discards leftover .work / .new.
 // RomFS image (dm/tools/romfs_image.py): DM_ROMFS may name one image file instead of a folder. Its index is read at mount; a file handle is then a validated
-// table entry (below) holding a duplicate of the image descriptor plus the entry's offset/size, read with pread, and a directory lists its consecutive children.
+// table entry (below) retaining the image (no per-open host descriptor: many open files must not exhaust RLIMIT_NOFILE) plus the entry's offset/size, read
+// with pread on the image's one shared descriptor, and a directory lists its consecutive children.
 // One file instead of a few hundred thousand copies to an iPhone at full speed: a folder copy of Tears of the Kingdom's 304,000 files ran the phone's file service out of open files
 // Validated file-handle table: bit 56 tag, generation in bits 16..55, slot in bits
 // 0..15 (bit 60 after FH_OUT). A handle is only ever a slot+generation pair checked
 // against this table: a forged, stale (closed, slot since reused) or out-of-range
 // handle -- host fd or RomFS image entry alike -- finds no entry and fails, instead
 // of dereferencing a mount/entry index or landing on a reused host descriptor.
-// Operations duplicate the entry's descriptor under the table lock, so a Close on
-// another thread cannot close/reuse the descriptor mid-operation either.
+// Operations on a host-fd entry duplicate its descriptor under the table lock, so a
+// Close on another thread cannot close/reuse the descriptor mid-operation either.
+// Image entries instead retain the refcounted image and borrow its descriptor:
+// closing the handle drops only the reference, never the shared descriptor.
 #define FH_TABLE_H(h) (((h) >> 56) == 1)
 #define FH_SLOT(h) ((uint32_t)((h) & 0xffffu))
 #define FH_GEN(h) ((uint64_t)(((h) >> 16) & 0xffffffffffull))
@@ -95,7 +98,8 @@ static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
 typedef struct {
     int kind;              // 0 free, FH_KIND_FD, FH_KIND_IMG
-    int fd;                // owned descriptor (image entries: a dup of the image fd)
+    int fd;                // owned descriptor (FH_KIND_FD); -1 for image entries
+    romfs_img *img;        // retained image (FH_KIND_IMG), else NULL
     int mode;              // guest open mode
     uint16_t txn_token;    // 1-based canonical transaction index, or 0
     uint64_t gen;          // handle generation for this slot
@@ -108,12 +112,14 @@ static pthread_mutex_t g_fh_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_fh_hint;
 typedef struct {
     int kind, fd, mode;
+    romfs_img *img;        // retained for the snapshot (FH_KIND_IMG): fd is borrowed from it, never closed here
     uint16_t txn_token;
     uint64_t txn_gen, base, size;
     char *logpath;         // owned copy, or NULL
 } fh_snap;
-// Allocate a table entry taking ownership of fd on success. Returns the host handle, or 0.
-static uint64_t fh_alloc(int kind, int fd, int mode, uint16_t txn_token, uint64_t txn_gen, uint64_t base, uint64_t size) {
+// Allocate a table entry taking ownership of fd (FH_KIND_FD) or of one image
+// reference (FH_KIND_IMG) on success. Returns the host handle, or 0.
+static uint64_t fh_alloc(int kind, int fd, romfs_img *img, int mode, uint16_t txn_token, uint64_t txn_gen, uint64_t base, uint64_t size) {
     pthread_mutex_lock(&g_fh_lock);
     for (uint32_t n = 0; n < MAX_FH_HANDLES; n++) {
         uint32_t slot = (g_fh_hint + n) & (MAX_FH_HANDLES - 1);
@@ -121,7 +127,7 @@ static uint64_t fh_alloc(int kind, int fd, int mode, uint16_t txn_token, uint64_
         if (e->kind) continue;
         uint64_t gen = (e->gen + 1) & 0xffffffffffull;
         if (!gen) gen = 1;
-        *e = (fh_ent){.kind = kind, .fd = fd, .mode = mode, .txn_token = txn_token,
+        *e = (fh_ent){.kind = kind, .fd = fd, .img = img, .mode = mode, .txn_token = txn_token,
                       .gen = gen, .txn_gen = txn_gen, .base = base, .size = size};
         g_fh_hint = slot + 1;
         pthread_mutex_unlock(&g_fh_lock);
@@ -135,15 +141,18 @@ static fh_ent *fh_lookup_locked(uint64_t h) {   // g_fh_lock held
     fh_ent *e = &g_fh[FH_SLOT(h)];
     return e->kind && e->gen == FH_GEN(h) ? e : NULL;
 }
-// Validate h and snapshot it, duplicating its descriptor so the caller can use it
-// without the lock. Caller closes snap->fd and frees snap->logpath. 0 = no such handle.
+// Validate h and snapshot it so the caller can use it without the lock: a host-fd
+// entry's descriptor is duplicated, an image entry's image is retained and its
+// descriptor borrowed (no host fd per operation either). Caller runs
+// fh_snap_done and frees snap->logpath through it. 0 = no such handle.
 static int fh_acquire(uint64_t h, fh_snap *snap) {
     pthread_mutex_lock(&g_fh_lock);
     fh_ent *e = fh_lookup_locked(h);
     if (!e) { pthread_mutex_unlock(&g_fh_lock); return 0; }
-    int fd = fcntl(e->fd, F_DUPFD_CLOEXEC, 0);
+    romfs_img *img = e->kind == FH_KIND_IMG ? romfs_image_retain(e->img) : NULL;
+    int fd = img ? img->fd : fcntl(e->fd, F_DUPFD_CLOEXEC, 0);
     if (fd < 0) { pthread_mutex_unlock(&g_fh_lock); return 0; }
-    *snap = (fh_snap){.kind = e->kind, .fd = fd, .mode = e->mode, .txn_token = e->txn_token,
+    *snap = (fh_snap){.kind = e->kind, .fd = fd, .img = img, .mode = e->mode, .txn_token = e->txn_token,
                       .txn_gen = e->txn_gen, .base = e->base, .size = e->size,
                       .logpath = e->logpath ? strdup(e->logpath) : NULL};
     pthread_mutex_unlock(&g_fh_lock);
@@ -163,7 +172,9 @@ static int fh_valid(uint64_t h) {
     return ok;
 }
 static void fh_snap_done(fh_snap *snap) {
-    if (snap->fd >= 0) close(snap->fd);
+    if (snap->img) romfs_image_close(snap->img);   // borrowed descriptor: drop the reference, do not close it
+    else if (snap->fd >= 0) close(snap->fd);
+    snap->img = NULL;
     snap->fd = -1;
     free(snap->logpath);
     snap->logpath = NULL;
@@ -182,11 +193,13 @@ static int fh_close_handle(uint64_t h) {   // 1 when h was a live table handle
     fh_ent *e = fh_lookup_locked(h);
     if (!e) { pthread_mutex_unlock(&g_fh_lock); return 0; }
     int fd = e->fd;
+    romfs_img *img = e->img;
     char *logpath = e->logpath;
     uint64_t gen = e->gen;
     *e = (fh_ent){.fd = -1, .gen = gen};   // gen kept: the next alloc bumps it, so this handle stays stale
     pthread_mutex_unlock(&g_fh_lock);
-    close(fd);
+    if (img) romfs_image_close(img);
+    else close(fd);
     free(logpath);
     return 1;
 }
@@ -440,7 +453,7 @@ static Result mount(const char *name, const char *dir, int ro) { return mount_im
 
 // Add-on content and cache storage under a name the game gives back. On Horizon Unmount releases the name and the next mount under it gets the target it names: Pokémon Friends'
 // AocVersionCheker mounts each add-on as "AVCtitle", reads its AocVersion/AocVersion_<label>.json and unmounts it, and Taiko no Tatsujin: Rhythm Festival's plugin mounts cache
-// storage index 1, unmounts it, and mounts index 2 under the same name. The host's table keeps its entries, as an open image file holds its own duplicated descriptor and entry snapshot: Unmount
+// storage index 1, unmounts it, and mounts index 2 under the same name. The host's table keeps its entries, as an open image file retains the image and its entry snapshot: Unmount
 // marks a releasable entry released (host_unmount; it keeps its name for the log, and no name lookup matches it, mnt_is), and a later mount of the same target and mode takes that
 // entry back under the same lock, so cycling indices does not grow the table. A different target under a name still in use is refused with RES_PATH_EXISTS, as on Horizon.
 static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro, NULL, -1); }
@@ -2190,10 +2203,11 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (img_path(path, &mi, &k)) {
         if (k < 0) return err_res("open", path);
         if (mode & (MODE_WRITE | MODE_APPEND)) { log_ro_write(path); return RES_FAIL; }
-        // Snapshot the entry under the path lock and duplicate the image descriptor:
-        // the handle then names this entry's bytes even if the mount is later
-        // released/reused, and no later operation dereferences the mount table.
-        int img_fd = -1;
+        // Snapshot the entry under the path lock and retain the image (no host
+        // descriptor per open): the handle then names this entry's bytes even if
+        // the mount is later released/reused, and no later operation
+        // dereferences the mount table.
+        romfs_img *img = NULL;
         uint64_t base = 0, size = 0;
         {
             PATH_LOCK();
@@ -2202,13 +2216,12 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
             if (!ent->type) return RES_PATH_NOT_FOUND;
             if ((ent->flags & IMG_ENT_DAMAGED) && !(__atomic_fetch_or(&ent->flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED))
                 LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);
-            img_fd = fcntl(g_mnt[mi].img->fd, F_DUPFD_CLOEXEC, 0);
+            img = romfs_image_retain(g_mnt[mi].img);
             base = ent->a;
             size = ent->b;
         }
-        if (img_fd < 0) return RES_FAIL;
-        uint64_t handle = fh_alloc(FH_KIND_IMG, img_fd, MODE_READ, 0, 0, base, size);
-        if (!handle) { close(img_fd); return RES_FAIL; }
+        uint64_t handle = fh_alloc(FH_KIND_IMG, -1, img, MODE_READ, 0, 0, base, size);
+        if (!handle) { romfs_image_close(img); return RES_FAIL; }
         *out = FH_OUT(handle);
         fslog_open(handle, path);
         if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → image entry %lld", (now_ns() - g_t0_ns) / 1e9, path, mode, (long long)k);
@@ -2225,7 +2238,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
       for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, ln) && g_mnt[i].txn_root >= 0) {
           int txn = g_mnt[i].txn_root; token = (uint16_t)(txn + 1); gen = atomic_load(&g_mnt[txn].work_gen); break;
       } }
-    uint64_t handle = fh_alloc(FH_KIND_FD, fd, mode, token, gen, 0, 0);
+    uint64_t handle = fh_alloc(FH_KIND_FD, fd, NULL, mode, token, gen, 0, 0);
     if (!handle) { close(fd); return RES_FAIL; }
     *out = FH_OUT(handle);
     fslog_open(handle, path);
@@ -2320,7 +2333,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
     } else {
         if (!fh_acquire(h, &snap)) { *out = 0; return RES_FAIL; }   // forged/stale handle: no entry, no dereference
         fd = snap.fd;
-        if (snap.kind == FH_KIND_IMG) {   // read the duplicated image descriptor at the entry's offset, never past its end
+        if (snap.kind == FH_KIND_IMG) {   // pread the image's shared descriptor at the entry's offset, never past its end
             base = snap.base > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)snap.base;
             sz = off < 0 || (uint64_t)off >= snap.size ? 0 : (size_t)(snap.size - (uint64_t)off) < sz ? (size_t)(snap.size - (uint64_t)off) : sz;
         } else {

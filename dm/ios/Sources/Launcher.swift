@@ -547,10 +547,13 @@ private struct RoomCodeRow: View {
             result = code
         }
     }
-    @State private var hostCode: String? = RoomCodeRow.freshHostRoom()?.code
-    @State private var creating = false
-    @State private var createFailed = false
-    @State private var hostExpired = false
+    // Owned by LauncherView and bound in: the inline panel and the
+    // Multiplayer sheet both show this row, and a code generated in one
+    // must be the code the other shows (no per-instance copy to go stale).
+    @Binding var hostCode: String?
+    @Binding var creating: Bool
+    @Binding var createFailed: Bool
+    @Binding var hostExpired: Bool
     private let theme = LauncherTheme.current
 
     private var subtitle: String {
@@ -730,11 +733,16 @@ private struct LauncherView: View {
     @State private var cloudNote = ""
     @State private var showingMods = false
     @State private var showingCheats = false
+    @State private var showingMultiplayer = false
     @State private var roomAlert: String? = nil
     @State private var hudChoice = SwordHUDRow.saved
     @State private var roomEnabled = RoomCodeRow.savedEnabled
     @State private var roomMode = RoomCodeRow.savedMode
     @State private var roomCode = RoomCodeRow.savedCode
+    @State private var roomHostCode: String? = RoomCodeRow.freshHostRoom()?.code
+    @State private var roomCreating = false
+    @State private var roomCreateFailed = false
+    @State private var roomHostExpired = false
     @State private var tab = "play"
     @State private var card = "multiplayer"
     @State private var heroGlow = false   // slow Zacian glow pulse (transform/opacity only)
@@ -779,6 +787,7 @@ private struct LauncherView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showingMods) { ModManagerView() }
         .sheet(isPresented: $showingCheats) { CheatManagerView() }
+        .sheet(isPresented: $showingMultiplayer) { multiplayerSheet }
         .alert("Online Room", isPresented: Binding(get: { roomAlert != nil }, set: { if !$0 { roomAlert = nil } })) { Button("OK", role: .cancel) {} } message: { Text(roomAlert ?? "") }
         // Native fileImporter above the landscape/portrait split: presents UIDocumentPickerViewController directly (not embedded as a child of a SwiftUI sheet host), avoids per-row Section modifiers (LNPANDY/NX2Apple#315), and keeps picker identity across orientation changes (seedds/nxnative#3278).
         .fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
@@ -998,19 +1007,64 @@ private struct LauncherView: View {
 
     private var roomPanel: some View {
         RoomCodeRow(enabled: $roomEnabled, mode: $roomMode, code: $roomCode,
-                    fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
+                    fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"),
+                    hostCode: $roomHostCode, creating: $roomCreating,
+                    createFailed: $roomCreateFailed, hostExpired: $roomHostExpired)
             .padding(16)
             .launcherGlass(radius: 20)
-            .id("onlineRoom")
     }
 
-    private func bottomCard(_ title: String, _ sub: String, _ icon: String, _ value: String, compact: Bool = false,
-                            action: (() -> Void)? = nil) -> some View {
+    /// Multiplayer card sheet, like Game Mods / Cheats: the same
+    /// roomPanel (same bindings and env gating) as the inline panel, so
+    /// Host/Join, Generate Code, the code field and the toggle behave
+    /// identically in both places.
+    private var multiplayerSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "person.2.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(theme.accent)
+                            .frame(width: 36, height: 36)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Multiplayer").font(.headline).foregroundStyle(.white)
+                            Text("Battle and trade over the internet.")
+                                .font(.footnote).foregroundStyle(.white.opacity(0.6))
+                        }
+                    }
+                    roomPanel
+                    Text("Host: Generate Code, share it, then press Play within \(Int(RoomCodeRow.hostWindow)) seconds. Join: enter the host's 6-letter code, then press Play. In-game, use Y-Comm Link Trade with the same trade code.")
+                        .font(.footnote).foregroundStyle(.white.opacity(0.6))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(20)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+            }
+            .background {
+                LinearGradient(colors: [theme.washTop, theme.washBottom],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .ignoresSafeArea()
+            }
+            .navigationTitle("Multiplayer")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showingMultiplayer = false }.fontWeight(.semibold)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func bottomCard(_ title: String, _ sub: String, _ icon: String, _ value: String, compact: Bool = false) -> some View {
         Button {
             card = value
+            if value == "multiplayer" { openMultiplayer() }
             if value == "mods" { showingMods = true }
             if value == "cheats" { showingCheats = true }
-            action?()
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon)
@@ -1043,13 +1097,12 @@ private struct LauncherView: View {
 
     // Two cards side by side, stacked when the width would truncate them
     // (small portrait phones, narrow split view).
-    @ViewBuilder private func bottomCards(width: CGFloat, compact: Bool = true,
-                                          multiplayer: @escaping () -> Void = {}) -> some View {
+    @ViewBuilder private func bottomCards(width: CGFloat, compact: Bool = true) -> some View {
         // Three cards (Sword adds Cheats) need ~560pt side by side or the
         // titles truncate; below that they stack and the page scrolls.
         if width < 560 {
             VStack(spacing: 12) {
-                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact, action: multiplayer)
+                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact)
                 bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: compact)
                 if SwordCheats.isSword {
                     bottomCard("Cheats", "Money · Items", "wand.and.stars", "cheats", compact: compact)
@@ -1057,7 +1110,7 @@ private struct LauncherView: View {
             }
         } else {
             HStack(spacing: 12) {
-                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact, action: multiplayer)
+                bottomCard("Multiplayer", "Battle · Trade", "person.2.fill", "multiplayer", compact: compact)
                 bottomCard("Game Mods", "Skins · More", "puzzlepiece.extension.fill", "mods", compact: compact)
                 if SwordCheats.isSword {
                     bottomCard("Cheats", "Money · Items", "wand.and.stars", "cheats", compact: compact)
@@ -1074,7 +1127,6 @@ private struct LauncherView: View {
         // panel stack full-width: side by side the room row (Host|Join +
         // Generate Code) does not fit its share and overflows. Content is
         // capped and centred so iPad landscape does not stretch the cards.
-        ScrollViewReader { proxy in
         ScrollView {
             VStack(spacing: 12) {
                 if width < 700 {
@@ -1087,37 +1139,33 @@ private struct LauncherView: View {
                         roomPanel.frame(width: min(368, width * 0.45))
                     }
                 }
-                bottomCards(width: width, multiplayer: { openMultiplayer(proxy) })
+                bottomCards(width: width)
             }
             .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 12)
             .frame(maxWidth: 1128)
             .frame(maxWidth: .infinity)
         }
-        }
     }
 
     /// Multiplayer card: turn the Online Room on (unless env.txt fixed it)
-    /// and bring its panel into view, instead of only highlighting the card.
-    private func openMultiplayer(_ proxy: ScrollViewProxy) {
+    /// and open its sheet, instead of only highlighting the card.
+    private func openMultiplayer() {
         if !m.fixed.contains("DM_ROOM") && !m.fixed.contains("DM_NETWORK") { roomEnabled = true }
-        if reduceMotion { proxy.scrollTo("onlineRoom", anchor: .center) }
-        else { withAnimation(.snappy(duration: 0.3, extraBounce: 0)) { proxy.scrollTo("onlineRoom", anchor: .center) } }
+        showingMultiplayer = true
     }
 
     private func playPortrait(_ width: CGFloat) -> some View {
         // Capped and centred like Settings (760pt) so iPad portrait does
         // not stretch the room panel/cards edge to edge.
-        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 heroTitle()
                 roomPanel
-                bottomCards(width: width, compact: false, multiplayer: { openMultiplayer(proxy) })
+                bottomCards(width: width, compact: false)
             }
             .padding(.horizontal, 20).padding(.vertical, 16)
             .frame(maxWidth: 800)
             .frame(maxWidth: .infinity)
-        }
         }
     }
 

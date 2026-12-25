@@ -12,10 +12,17 @@ typedef struct { uint64_t a, b; uint32_t name; uint16_t nlen; uint8_t type, flag
 _Static_assert(sizeof(img_ent) == 24, "RomFS image entry layout");
 #define IMG_ENT_DAMAGED 1    // in the image: this file failed the NCA's hash check and was written as read (nx_extract --allow-damaged)
 #define IMG_ENT_REPORTED 2   // in memory only: the host has named this damaged file in its log
-typedef struct { int fd; uint64_t n, damaged; img_ent *e; const char *names; } romfs_img;
+typedef struct { int fd; uint64_t n, damaged; img_ent *e; const char *names; int refs; } romfs_img;   // refs: atomic (below); the opener owns one
 
-static void romfs_image_close(romfs_img *m) {
-    if (m) { close(m->fd); free(m->e); free(m); }
+// Open image-file handles retain the image instead of duplicating its descriptor:
+// many guest opens then cost no host fds, and pread on the one shared descriptor is
+// offset-explicit, so concurrent readers need no per-handle descriptor either.
+static romfs_img *romfs_image_retain(romfs_img *m) {
+    if (m) __atomic_fetch_add(&m->refs, 1, __ATOMIC_ACQ_REL);
+    return m;
+}
+static void romfs_image_close(romfs_img *m) {   // drop one reference; the last closes the descriptor
+    if (m && __atomic_fetch_sub(&m->refs, 1, __ATOMIC_ACQ_REL) == 1) { close(m->fd); free(m->e); free(m); }
 }
 static int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
     size_t got = 0;
@@ -37,7 +44,7 @@ static romfs_img *romfs_image_open(const char *path) {
     memcpy(&ioff, h + 8, 8); memcpy(&isz, h + 16, 8); memcpy(&n, h + 24, 8);
     if (!n || n > UINT32_MAX || ioff < sizeof h || ioff > (uint64_t)st.st_size || isz != (uint64_t)st.st_size - ioff || isz > SIZE_MAX || n > isz / sizeof(img_ent)) goto bad;
     if (!(m = calloc(1, sizeof *m))) goto bad;
-    m->fd = fd;
+    m->fd = fd; m->refs = 1;
     if (!(m->e = malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;
     m->n = n; m->names = (const char *)m->e + n * sizeof(img_ent);
     uint64_t pool = isz - n * sizeof(img_ent), next_child = 1;

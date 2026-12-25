@@ -1,6 +1,10 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// The launcher Game Mods sheet, themed like the Cheats sheet
+/// (CheatManagerView): cyan/green on deep teal-navy glass, no blur over
+/// the animated background. Presentation only — import, toggles, order,
+/// presets, restore/undo and the last-opened list keep ModStore's logic.
 struct ModManagerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var state = ModState()
@@ -15,18 +19,99 @@ struct ModManagerView: View {
     @State private var opened: [String] = []
     private let store = ModStore.current
 
+    // Same tokens as CheatManagerView so the two sheets read as one menu.
+    private let accent = Color(red: 0.35, green: 0.95, blue: 0.55)
+    private let cyan = Color(red: 0.35, green: 0.85, blue: 1.0)
+    private let panel = Color(red: 0.03, green: 0.10, blue: 0.13).opacity(0.92)
+    private var sheetBackground: LinearGradient {
+        LinearGradient(colors: [Color(red: 0.02, green: 0.07, blue: 0.10),
+                                Color(red: 0.01, green: 0.04, blue: 0.06)],
+                       startPoint: .top, endPoint: .bottom)
+    }
+
+    private func rowIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(cyan)
+            .frame(width: 36, height: 36)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            .accessibilityHidden(true)
+    }
+
+    /// Icon chip + title/subtitle row shared by the plain action rows.
+    private func actionRow(_ icon: String, _ title: String, _ subtitle: String? = nil) -> some View {
+        HStack(spacing: 12) {
+            rowIcon(icon)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).fontWeight(.semibold).foregroundStyle(.primary)
+                if let subtitle {
+                    Text(subtitle).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 8)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    Button { picking = true } label: { Label("Import ZIP", systemImage: "square.and.arrow.down") }
-                    if busy { ProgressView("Installing mod…") }
+                    HStack(spacing: 12) {
+                        rowIcon("puzzlepiece.extension.fill")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Game Mods").font(.headline)
+                            Text("Toggle and reorder mods; changes apply on Play.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(minHeight: 44)
+                    .listRowBackground(panel)
+                }
+
+                Section {
+                    Button { picking = true } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "square.and.arrow.down.fill")
+                                .font(.system(size: 17, weight: .semibold))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Import ZIP").fontWeight(.bold)
+                                Text("RomFS replacement ZIP from Files")
+                                    .font(.footnote).opacity(0.85)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.footnote.weight(.bold)).opacity(0.7)
+                        }
+                        .foregroundStyle(Color.black.opacity(0.85))
+                        .padding(.vertical, 6)
+                    }
+                    .frame(minHeight: 52)
+                    .listRowBackground(LinearGradient(colors: [cyan, accent],
+                                                       startPoint: .leading, endPoint: .trailing))
+                    .accessibilityLabel("Import mod ZIP file")
+                    if busy {
+                        HStack(spacing: 12) {
+                            ProgressView().tint(accent)
+                            Text("Installing mod…").fontWeight(.semibold)
+                        }
+                        .frame(minHeight: 44)
+                        .listRowBackground(panel)
+                    }
+                } header: {
+                    Text("Add a Mod")
                 } footer: {
                     Text("Import a RomFS replacement ZIP for this game from Files.")
                 }
+
                 Section {
                     ForEach(Array(state.order.enumerated()), id: \.element) { index, name in
-                        HStack {
+                        HStack(spacing: 12) {
+                            rowIcon("puzzlepiece.fill")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(name).fontWeight(.semibold).lineLimit(2)
+                                Text("Priority \(index + 1) · \(state.enabled.contains(name) ? "On" : "Off")")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
                             Toggle(name, isOn: Binding(
                                 get: { state.enabled.contains(name) },
                                 set: { on in change { s in
@@ -34,28 +119,42 @@ struct ModManagerView: View {
                                     if on { s.enabled.append(name) }
                                 } }
                             ))
+                            .labelsHidden()
+                            .tint(accent)
                             Menu {
                                 Button("Move Up") { move(name, by: -1) }.disabled(index == 0)
                                 Button("Move Down") { move(name, by: 1) }.disabled(index + 1 == state.order.count)
                                 Button("Use Only This Mod") { change { $0.enabled = [name] } }
                                 Button("Delete Mod", role: .destructive) { deleting = name }
                             } label: {
-                                Image(systemName: "ellipsis.circle").padding(.leading, 8)
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(cyan)
+                                    .frame(width: 44, height: 44)
                             }
+                            .accessibilityLabel("Options for \(name)")
                         }
+                        .frame(minHeight: 52)
+                        .listRowBackground(panel)
                     }
-                    if state.order.isEmpty { Text("No installed mods").foregroundStyle(.secondary) }
+                    if state.order.isEmpty {
+                        actionRow("tray", "No installed mods", "Import a ZIP above to add one.")
+                            .frame(minHeight: 44)
+                            .listRowBackground(panel)
+                    }
                 } header: {
                     Text("Installed Mods")
                 } footer: {
                     Text("Higher mods win when files overlap. Changes apply when you press Play.")
                 }
+
                 Section {
                     ForEach(state.presetList) { preset in
                         Button { run { try store.applyPreset(preset.name) } } label: {
-                            HStack {
+                            HStack(spacing: 12) {
+                                rowIcon("bookmark.fill")
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(preset.name).foregroundStyle(.primary)
+                                    Text(preset.name).fontWeight(.semibold).foregroundStyle(.primary)
                                     Text(preset.selection.enabled.isEmpty
                                          ? "No mods enabled"
                                          : preset.selection.enabled.joined(separator: ", "))
@@ -67,44 +166,87 @@ struct ModManagerView: View {
                                 // sets priority, still must match exactly).
                                 if preset.selection.order == state.order,
                                    Set(preset.selection.enabled) == Set(state.enabled) {
-                                    Image(systemName: "checkmark").foregroundStyle(.tint)
+                                    Image(systemName: "checkmark")
+                                        .fontWeight(.bold)
+                                        .foregroundStyle(accent)
+                                        .accessibilityLabel("Current preset")
                                 }
                             }
                         }
+                        .frame(minHeight: 44)
+                        .listRowBackground(panel)
                         .swipeActions {
                             Button("Delete", role: .destructive) { run { try store.deletePreset(preset.name) } }
                         }
                     }
-                    if state.presetList.isEmpty { Text("No presets").foregroundStyle(.secondary) }
+                    if state.presetList.isEmpty {
+                        actionRow("bookmark", "No presets", "Save the current setup below.")
+                            .frame(minHeight: 44)
+                            .listRowBackground(panel)
+                    }
                     Button { presetName = ""; namingPreset = true } label: {
-                        Label("Save Current as Preset", systemImage: "bookmark")
-                    }.disabled(state.order.isEmpty)
+                        actionRow("bookmark", "Save Current as Preset")
+                    }
+                    .disabled(state.order.isEmpty)
+                    .frame(minHeight: 44)
+                    .listRowBackground(panel)
                 } header: {
                     Text("Presets")
                 } footer: {
                     Text("A preset saves which mods are on and their order. Tap one to apply it; swipe to delete.")
                 }
+
                 Section {
-                    Button("Restore Original Files") { restoring = true }.disabled(state.enabled.isEmpty)
-                    Button("Undo Last Change") { run { try store.undo() } }.disabled(state.previous == nil)
-                    NavigationLink("Last Opened Mod Files") {
+                    Button { restoring = true } label: {
+                        actionRow("arrow.counterclockwise", "Restore Original Files",
+                                  "Turn every installed mod off.")
+                    }
+                    .disabled(state.enabled.isEmpty)
+                    .frame(minHeight: 44)
+                    .listRowBackground(panel)
+                    Button { run { try store.undo() } } label: {
+                        actionRow("arrow.uturn.backward", "Undo Last Change")
+                    }
+                    .disabled(state.previous == nil)
+                    .frame(minHeight: 44)
+                    .listRowBackground(panel)
+                    NavigationLink {
                         List {
-                            if opened.isEmpty { Text("No mod-file opens recorded in the previous session.") }
+                            if opened.isEmpty {
+                                Text("No mod-file opens recorded in the previous session.")
+                                    .foregroundStyle(.secondary)
+                                    .frame(minHeight: 44)
+                                    .listRowBackground(panel)
+                            }
                             ForEach(Array(opened.enumerated()), id: \.offset) { _, line in
                                 Text(line).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                                    .listRowBackground(panel)
                             }
-                        }.navigationTitle("Last Opened Mod Files")
+                        }
+                        .scrollContentBackground(.hidden)
+                        .background(sheetBackground)
+                        .navigationTitle("Last Opened Mod Files")
+                    } label: {
+                        actionRow("clock.arrow.circlepath", "Last Opened Mod Files",
+                                  "What the game loaded last session.")
                     }
+                    .frame(minHeight: 44)
+                    .listRowBackground(panel)
+                } header: {
+                    Text("Manage")
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(sheetBackground)
             .disabled(busy || !loaded)
             .navigationTitle("Game Mods")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }.disabled(busy)
+                    Button("Done") { dismiss() }.fontWeight(.semibold).disabled(busy)
                 }
             }
         }
+        .preferredColorScheme(.dark)
         .interactiveDismissDisabled(busy)
         .onAppear {
             store.finishDeletion()

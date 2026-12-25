@@ -498,6 +498,7 @@ static uint32_t g_lw_member_vip[LW_MAX_MEMBERS];                     // network 
 static int g_lw_was_host;                                            // seat 0 (or the launcher's pre-created host seat)
 static int g_lw_force_create;                                        // next hello CREATEs a fresh room (host's room/seat is gone)
 static _Atomic int g_lw_registered;
+static _Atomic uint32_t g_lw_register_pending;   // token of the latest REGISTER sent since the gate last closed; REGISTERED carries no token, so it may only answer that REGISTER
 static _Atomic int g_lw_seat_confirmed;   // a ROOM frame for the current connection confirmed our seat; REGISTERED alone never opens the gate
 static int g_lw_hello_resume;             // g_lw_lock only: the hello on this connection was RESUME (an ERROR reply then means the seat/token is bad)
 static _Atomic int g_lw_room_dead;   // ERROR ended this session: supervisor breaks and reconnects; the hello choice is in the state above
@@ -510,6 +511,7 @@ static int lw_ready(void) {
 // g_lw_lock with this inside the same critical section, so no sender can observe a
 // new token paired with the old vip (or the reverse) through lw_ready().
 static void lw_gate_close(void) {
+    atomic_store_explicit(&g_lw_register_pending, 0, memory_order_release);
     atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
     atomic_store_explicit(&g_lw_seat_confirmed, 0, memory_order_release);
 }
@@ -599,6 +601,12 @@ static int lw_send_data(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, co
 static void lw_udp_send_simple(uint8_t type) {   // REGISTER / KEEPALIVE
     pthread_mutex_lock(&g_lw_lock);
     uint32_t token = g_lw_token; int sock = g_relay_sock; int udp = sock >= 0 ? dup(sock) : -1;
+    // Record the REGISTER's token before sending, under the same lock token changes
+    // take: a REGISTERED may then only open the gate for a REGISTER actually sent
+    // for the current token since the gate last closed (lw_on_room clears it via
+    // lw_gate_close before its REGISTER), never for a retained/pre-ROOM token.
+    if (type == 0x01 && udp >= 0 && token)
+        atomic_store_explicit(&g_lw_register_pending, token, memory_order_release);
     pthread_mutex_unlock(&g_lw_lock);
     if (udp < 0 || !token) { if (udp >= 0) close(udp); return; }
     uint8_t pkt[9]; lw_put32(pkt, 0x594e414cu); pkt[4] = type; lw_put32(pkt + 5, token);
@@ -805,10 +813,19 @@ static int lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
 static void lw_on_udp(const uint8_t *pkt, size_t n) {
     if (n < 5 || lw_get32(pkt) != 0x594e414cu) return;
     if (pkt[4] == 0x81) {   // REGISTERED: only for a seat a ROOM frame confirmed on this
-        // connection. A REGISTERED answering a pre-ROOM REGISTER with a retained token
-        // must not open the gate before the seat is confirmed (the vip may be stale).
-        if (!atomic_load_explicit(&g_lw_seat_confirmed, memory_order_acquire)) return;
-        if (!atomic_exchange_explicit(&g_lw_registered, 1, memory_order_acq_rel))
+        // connection, and only answering a REGISTER sent for the current token since
+        // the gate last closed. REGISTERED carries no token, so a delayed one for an
+        // old token can still land after the new REGISTER and open the gate early;
+        // that is healed, not trusted forever, because the supervisor keeps
+        // re-REGISTERing periodically (below) instead of switching to KEEPALIVE, so
+        // a lost new REGISTER is retried until the server really has this endpoint.
+        pthread_mutex_lock(&g_lw_lock);   // against token/gate changes, which take this lock
+        int accept = atomic_load_explicit(&g_lw_seat_confirmed, memory_order_acquire) &&
+                     g_lw_token &&
+                     atomic_load_explicit(&g_lw_register_pending, memory_order_acquire) == g_lw_token;
+        int was = accept ? atomic_exchange_explicit(&g_lw_registered, 1, memory_order_acq_rel) : 1;
+        pthread_mutex_unlock(&g_lw_lock);
+        if (accept && !was)
             fprintf(stderr, "lanywhere: UDP registered, state=ready (LDN gate open)\n");
         return;
     }
@@ -1032,7 +1049,7 @@ static int lw_resolve(const char *host, const char *port, struct sockaddr_in *ou
     free(req);
     return gai ? -1 : 0;
 }
-// Supervisor: owns TCP+UDP sockets, PING/KEEPALIVE timers, reconnect with backoff. RESUME is retried
+// Supervisor: owns TCP+UDP sockets, PING/REGISTER timers, reconnect with backoff. RESUME is retried
 // every 2s inside the server's 60s seat grace (protocol guidance: 55s), then a fresh JOIN/CREATE.
 static void *lw_supervisor_thread(void *unused) {
     (void)unused;
@@ -1100,7 +1117,11 @@ static void *lw_supervisor_thread(void *unused) {
             if (now - last_ping >= 5000) { last_ping = now; if (lw_tcp_send_frame(0x05, NULL, 0)) alive = 0; }
             if (now - last_udp >= (atomic_load_explicit(&g_lw_registered, memory_order_acquire) ? 5000u : 1000u)) {
                 last_udp = now;
-                lw_udp_send_simple(atomic_load_explicit(&g_lw_registered, memory_order_acquire) ? 0x03 : 0x01);
+                // REGISTER at both cadences, never KEEPALIVE alone: REGISTERED has no
+                // token, so a stale one can open the gate while this token's REGISTER
+                // was lost; stopping at KEEPALIVE then blackholed UDP for the session.
+                // Re-REGISTERing the same {token} is idempotent and re-acks each time.
+                lw_udp_send_simple(0x01);
             }
             if (r < 0) { if (errno == EINTR) continue; break; }
             if (pfds[1].revents & POLLIN) {
@@ -1293,43 +1314,72 @@ static int net_lan_name(const char *name) {
 }
 // Interface snapshot cache: LAN recv/send hold g_net_lock across admission checks
 // that used to call getifaddrs (a full interface walk) under it, stalling every
-// guest socket call. Lookups now read this snapshot; recv/send refresh it before
-// taking g_net_lock, and a lookup refreshes only when it is over a second old.
-// Lock order: g_net_lock -> g_ifcache_lock (stale lookup only); refresh never
-// takes g_net_lock, so there is no reverse order.
+// guest socket call. Lookups now only copy this snapshot (g_ifcache_lock is held
+// for the copy/publish alone, never across getifaddrs/if_nametoindex), so a lookup
+// under g_net_lock can never wait on an interface walk. Refresh is single-flight,
+// builds into a local array unlocked, and publishes briefly; callers refresh
+// before taking g_net_lock (recv/send) or at unlocked entry points (bind/connect/
+// accept/wait/send resolution/ipconfig), never from a snapshot lookup itself.
 typedef struct { unsigned index, flags; uint32_t ip, mask; char name[IF_NAMESIZE]; } net_if_ent;
 enum { NET_IFCACHE_MAX = 64 };
 static net_if_ent g_ifcache[NET_IFCACHE_MAX];
 static int g_ifcache_n;
 static uint64_t g_ifcache_at;
 static pthread_mutex_t g_ifcache_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_ifcache_refreshing;
 static void net_ifcache_refresh(void) {
     uint64_t now = net_ms();
     pthread_mutex_lock(&g_ifcache_lock);
-    if (g_ifcache_at && now - g_ifcache_at < 250) { pthread_mutex_unlock(&g_ifcache_lock); return; }
-    struct ifaddrs *list = NULL;
-    if (getifaddrs(&list)) { g_ifcache_at = now ? now : 1; pthread_mutex_unlock(&g_ifcache_lock); return; }
-    int n = 0;
-    for (const struct ifaddrs *p = list; p && n < NET_IFCACHE_MAX; p = p->ifa_next) {
-        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !p->ifa_name) continue;
-        net_if_ent *e = &g_ifcache[n++];
-        e->index = if_nametoindex(p->ifa_name);
-        e->flags = p->ifa_flags;
-        e->ip = ((const struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr;
-        e->mask = p->ifa_netmask && p->ifa_netmask->sa_family == AF_INET
-            ? ((const struct sockaddr_in *)p->ifa_netmask)->sin_addr.s_addr : 0;
-        snprintf(e->name, sizeof e->name, "%s", p->ifa_name);
-    }
-    freeifaddrs(list);
-    g_ifcache_n = n;
-    g_ifcache_at = now ? now : 1;
+    int fresh = g_ifcache_at && now - g_ifcache_at < 250;
+    int populated = g_ifcache_at != 0;
     pthread_mutex_unlock(&g_ifcache_lock);
+    if (fresh) return;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&g_ifcache_refreshing, &expected, 1,
+                                                 memory_order_acq_rel, memory_order_relaxed)) {
+        // Another thread is walking interfaces unlocked. With a snapshot already
+        // published, use it (at most one refresh stale) rather than stall; only a
+        // never-populated cache waits, bounded, and only here -- refresh callers
+        // never hold g_net_lock, snapshot lookups under it never call this.
+        for (int i = 0; !populated && i < 100 &&
+                        atomic_load_explicit(&g_ifcache_refreshing, memory_order_acquire); i++)
+            poll(NULL, 0, 1);
+        return;
+    }
+    // Re-check under the single-flight claim: a refresh may have just published.
+    now = net_ms();
+    pthread_mutex_lock(&g_ifcache_lock);
+    fresh = g_ifcache_at && now - g_ifcache_at < 250;
+    pthread_mutex_unlock(&g_ifcache_lock);
+    if (!fresh) {
+        struct ifaddrs *list = NULL;
+        net_if_ent built[NET_IFCACHE_MAX];
+        int n = -1;   // -1: getifaddrs failed, keep the previous snapshot
+        if (!getifaddrs(&list)) {
+            n = 0;
+            for (const struct ifaddrs *q = list; q && n < NET_IFCACHE_MAX; q = q->ifa_next) {
+                if (!q->ifa_addr || q->ifa_addr->sa_family != AF_INET || !q->ifa_name) continue;
+                net_if_ent *e = &built[n++];
+                e->index = if_nametoindex(q->ifa_name);
+                e->flags = q->ifa_flags;
+                e->ip = ((const struct sockaddr_in *)q->ifa_addr)->sin_addr.s_addr;
+                e->mask = q->ifa_netmask && q->ifa_netmask->sa_family == AF_INET
+                    ? ((const struct sockaddr_in *)q->ifa_netmask)->sin_addr.s_addr : 0;
+                snprintf(e->name, sizeof e->name, "%s", q->ifa_name);
+            }
+            freeifaddrs(list);
+        }
+        pthread_mutex_lock(&g_ifcache_lock);   // publish only: no walk under this lock
+        if (n >= 0) { memcpy(g_ifcache, built, (size_t)n * sizeof *built); g_ifcache_n = n; }
+        now = net_ms();
+        g_ifcache_at = now ? now : 1;
+        pthread_mutex_unlock(&g_ifcache_lock);
+    }
+    atomic_store_explicit(&g_ifcache_refreshing, 0, memory_order_release);
 }
 static int net_if_snapshot(net_if_ent out[NET_IFCACHE_MAX]) {
-    pthread_mutex_lock(&g_ifcache_lock);
-    int stale = !g_ifcache_at || net_ms() - g_ifcache_at >= 1000;
-    pthread_mutex_unlock(&g_ifcache_lock);
-    if (stale) net_ifcache_refresh();
+    // Copy only, never refresh: this runs under g_net_lock on admission paths, and
+    // refreshing here (or waiting on a refresh) would put getifaddrs back under it.
     pthread_mutex_lock(&g_ifcache_lock);
     int n = g_ifcache_n;
     memcpy(out, g_ifcache, (size_t)n * sizeof *out);
@@ -1467,7 +1517,7 @@ static size_t net_fanout_peers(uint32_t *out, size_t capacity) {
     }
     return n;
 }
-unsigned dm_net_lan_peer_interface(uint32_t network_order_addr) { return net_peer_interface(network_order_addr); }
+unsigned dm_net_lan_peer_interface(uint32_t network_order_addr) { net_ifcache_refresh(); return net_peer_interface(network_order_addr); }
 size_t dm_net_lan_peer_addresses(uint32_t *out, size_t capacity) { return net_peer_addresses(out, capacity); }
 static int net_set_scope(int fd, net_slot *s, unsigned index) {
     if (s->scope == index) return 0;
@@ -1521,6 +1571,7 @@ static int net_wait(const net_ref *r, short events, int64_t timeout, uint64_t st
             unsigned scope = live ? s->scope : 0;
             pthread_mutex_unlock(&g_net_lock);
             if (!live) return 9;
+            net_ifcache_refresh();   // unlocked: the peer lookup below only copies the snapshot
             if (conn == NET_NATIVE_PEER && (!scope || net_peer_interface(conn_addr) != scope)) return 101;   // ENETUNREACH
         } else if (!net_live(r)) return 9;
         int slice = NET_SLICE_MS;
@@ -1659,6 +1710,7 @@ int dm_net_bind(int guest, const void *addr, unsigned len) {
         int result = bind(r.fd, (struct sockaddr *)&a, sizeof a), err = errno; close(r.fd);
         return net_host_result(result, err);
     }
+    net_ifcache_refresh();   // unlocked, before the snapshot lookup and g_net_lock
     unsigned scope = net_local_interface(a.sin_addr.s_addr, 0);
     net_slot *s = net_lock_slot(&r);
     if (!s) { close(r.fd); return -1; }
@@ -1792,6 +1844,7 @@ int dm_net_connect(int guest, const void *addr, unsigned len) {
         close(r.fd); return result;
     }
     // Resolve destination and bound-interface scopes unlocked before locking g_net_lock
+    net_ifcache_refresh();
     unsigned index = net_peer_interface(a.sin_addr.s_addr);
     int broadcast = !index && net_broadcast_addr(a.sin_addr.s_addr);
     net_slot *s = net_lock_slot(&r);
@@ -1852,6 +1905,7 @@ int dm_net_listen(int guest, int backlog) {
 }
 // Admits an accepted TCP connection in LAN mode based on its peer and local endpoints (Darwin reports no arrival interface for TCP)
 static unsigned net_inbound_interface(int fd, uint32_t peer) {
+    net_ifcache_refresh();   // caller holds no g_net_lock; lookup only copies the snapshot
     unsigned index = net_peer_interface(peer);
     uint32_t local = index ? net_source(fd) : 0;
     return local && net_local_interface(local, 0) == index ? index : 0;
@@ -2248,6 +2302,7 @@ long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const
         close(r.fd); return result;
     }
     // Resolve interface scope, broadcast interface, and peer roster unlocked before locking g_net_lock
+    net_ifcache_refresh();
     unsigned index = addr ? net_peer_interface(a.sin_addr.s_addr) : 0;
     int broadcast = addr && !index && net_broadcast_addr(a.sin_addr.s_addr);
     unsigned bcast_if = broadcast ? net_broadcast_interface(a.sin_addr.s_addr) : 0;

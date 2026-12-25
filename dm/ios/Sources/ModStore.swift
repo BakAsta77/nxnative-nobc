@@ -255,6 +255,37 @@ struct ModStore {
               !overflow, cdEnd <= fileSize else {
             throw ModError("The ZIP has too many files to install.")
         }
+        // Bounding bytes is not bounding records: the EOCD entry count
+        // can lie low (entries=1 over a 53 MB directory of ~47-byte
+        // records) and Archive() then materialises ~1.1M entries
+        // before install()'s cap runs. A record is at least its
+        // 46 fixed bytes, so cdSize/46 bounds how many records the
+        // directory could hold; when that bound is over the cap,
+        // count the records exactly by walking their headers (seek
+        // past each name/extra/comment, nothing materialised) and
+        // reject over the cap before Archive(). Walking only in
+        // that case keeps a legit archive with long names -- few
+        // records, large directory -- installable.
+        if cdSize / 46 > UInt64(Self.maxEntries) {
+            var offset = cdOffset
+            var records = 0
+            while offset < cdEnd {
+                records += 1
+                guard records <= Self.maxEntries else {
+                    throw ModError("The ZIP has too many files to install.")
+                }
+                guard cdEnd - offset >= 46 else { throw ModError("That file is not a valid ZIP.") }
+                try handle.seek(toOffset: offset)
+                guard let header = try handle.read(upToCount: 46), header.count == 46 else {
+                    throw ModError("That file is not a valid ZIP.")
+                }
+                let hb = [UInt8](header)
+                guard sig(hb, 0, 0x01, 0x02) else { throw ModError("That file is not a valid ZIP.") }
+                let recordSize = UInt64(46 + le16(hb, 28) + le16(hb, 30) + le16(hb, 32))
+                guard recordSize <= cdEnd - offset else { throw ModError("That file is not a valid ZIP.") }
+                offset += recordSize
+            }
+        }
     }
 
     func install(_ zip: URL) throws {

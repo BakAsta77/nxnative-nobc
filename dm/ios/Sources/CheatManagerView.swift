@@ -302,18 +302,36 @@ enum SwordCheats {
         apply()
     }
 
-    /// The in-game menu toggled a cheat live in the engine (which rewrote
-    /// <build>.enabled itself): mirror it into the launcher's saved state
-    /// without apply(), so the next Play keeps the in-game choice.
-    static func noteEngineToggle(name: String, on: Bool) {
-        if let cheat = catalogue.first(where: { $0.name == name }) {
-            UserDefaults.standard.set(on, forKey: "launcher.cheat.\(cheat.id)")
-            return
+    /// The in-game menu toggled cheats live in the engine (which rewrote
+    /// <build>.enabled itself): mirror the whole batch into the
+    /// launcher's saved state without apply(), so the next Play keeps
+    /// the in-game choices. One decode and at most one encode of the
+    /// custom list for the batch: mirroring row by row re-decoded and
+    /// re-encoded the full JSON per cheat on the main thread, so a
+    /// safe-mode restore with 50 imported cheats froze the menu.
+    static func noteEngineToggles(_ states: [(name: String, on: Bool)]) {
+        let catalogueIDs = Dictionary(uniqueKeysWithValues: catalogue.map { ($0.name, $0.id) })
+        var custom: [CustomCheat]? = nil   // decoded once, on first custom row
+        var customIndex: [String: Int] = [:]
+        var customChanged = false
+        for state in states {
+            if let id = catalogueIDs[state.name] {
+                UserDefaults.standard.set(state.on, forKey: "launcher.cheat.\(id)")
+                continue
+            }
+            if custom == nil {
+                let decoded = customCheats
+                custom = decoded
+                for (i, cheat) in decoded.enumerated() where customIndex[cheat.name] == nil {
+                    customIndex[cheat.name] = i   // first match, as firstIndex did
+                }
+            }
+            guard let i = customIndex[state.name], var list = custom, list[i].enabled != state.on else { continue }
+            list[i].enabled = state.on
+            custom = list
+            customChanged = true
         }
-        var custom = customCheats
-        guard let i = custom.firstIndex(where: { $0.name == name }) else { return }
-        custom[i].enabled = on
-        customCheats = custom
+        if customChanged, let custom { customCheats = custom }
     }
 
     private static var folder: URL {

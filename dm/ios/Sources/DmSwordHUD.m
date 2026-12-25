@@ -12,6 +12,7 @@
 #include <string.h>   // strcmp
 
 int front_web_touch(void);   // web_apple.m: an offline HTML page is shown (front_ios.m front_web_attach)
+int dm_pad_scale(void);      // DmGamepad.m: classic controls size, 80/100/120 (percent); the gear matches its menu button
 
 static NSString *const kLayoutKey = @"DmSwordHUDLayout.v1";
 static NSString *const kStick = @"Stick";
@@ -201,6 +202,29 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 - (CGRect)rectForName:(NSString *)name in:(CGRect)safe {
     const DmHUDDef *def = [self defForName:name];
     NSArray<NSNumber *> *p = self.pos[name];
+    if ([name isEqualToString:@"Gear"]) {
+        // The gear is a window onto DmGamepad.m's classic menu button
+        // (hitTest lets its circle fall through), so its centre and
+        // radius are that button's, in every layout: defaultMenuCenter
+        // (safe mid-x, 22 units down, at least 14 separated) and
+        // menuHitRadius MAX(15u*1.6, 22), with u the classic unit
+        // (separated: min(safe height/430, safe width/700) capped 1.3;
+        // overlay: bounds height/430 capped 1.3; both scaled by the
+        // classic pad size, not hudScale). Sized from the safe height
+        // and hudScale instead, the gear outgrew the classic hit
+        // circle at hudScale 1.6 / pad 80, on iPad landscape and TV
+        // portrait (ref uncapped, centre offset): its outer ring fell
+        // through onto nothing, the hidden classic -/+ pills, or the
+        // offline web page. Now the drawn circle is the hit circle.
+        CGFloat base = self.separatedControls
+            ? MIN(MIN(safe.size.height / 430.0, safe.size.width / 700.0), 1.3)
+            : MIN(self.bounds.size.height / 430.0, 1.3);
+        CGFloat u = base * (dm_pad_scale() / 100.0);
+        CGFloat hitR = MAX(15 * u * 1.6, 22);
+        CGPoint c = CGPointMake(CGRectGetMidX(safe),
+                                CGRectGetMinY(safe) + MAX(22 * u, self.separatedControls ? 14 : 0));
+        return CGRectMake(c.x - hitR, c.y - hitR, hitR * 2, hitR * 2);
+    }
     // Separated (this view is DmLayout.controls, below the picture): cap the
     // diameter reference by width as DmGamepad.m's separated unit does
     // (min(height/430, width/700)), or portrait controls balloon with the
@@ -210,14 +234,6 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     CGFloat d = def->d * p[2].doubleValue * self.hudScale * ref;
     CGPoint c = CGPointMake(safe.origin.x + p[0].doubleValue * safe.size.width,
                             safe.origin.y + p[1].doubleValue * safe.size.height);
-    if (self.separatedControls && [name isEqualToString:@"Gear"]) {
-        // Centre on DmGamepad.m's classic menu button in the same rect
-        // (defaultMenuCenter: safe mid-x, 22 separated units down, at
-        // least 14), so the whole gear circle falls through onto its hit
-        // circle instead of only the part near the top of the rect.
-        CGFloat u = MIN(MIN(self.bounds.size.height / 430.0, self.bounds.size.width / 700.0), 1.3);
-        c = CGPointMake(CGRectGetMidX(safe), CGRectGetMinY(safe) + MAX(22 * u, 14));
-    }
     return CGRectMake(c.x - d / 2, c.y - d / 2, d, d);
 }
 
@@ -798,12 +814,15 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         ![self view:self.editBar containsControlAt:point])
         return self;
     // The gear circle is a window onto DmGamepad.m's classic menu button
-    // underneath (front_ios.m attaches this HUD above the pad; the classic
-    // gear stays centred under this circle): let that touch fall through
-    // so the in-game menu opens. In edit mode the gear is not draggable
-    // and still falls through, so the menu stays reachable.
+    // underneath (front_ios.m attaches this HUD above the pad; the gear
+    // rect is that button's centre and hit radius, rectForName): let
+    // that touch fall through so the in-game menu opens. No slop past
+    // the circle: a ring beyond the classic hit radius fell through
+    // onto the hidden classic -/+ pills or the web page. In edit mode
+    // the gear is not draggable and still falls through, so the menu
+    // stays reachable.
     CGRect gear = [self rectForName:@"Gear" in:self.safeRect];
-    if (hypot(point.x - CGRectGetMidX(gear), point.y - CGRectGetMidY(gear)) <= gear.size.width / 2 + 4)
+    if (hypot(point.x - CGRectGetMidX(gear), point.y - CGRectGetMidY(gear)) <= gear.size.width / 2)
         return nil;
     // An offline HTML page is shown under the pad (front_ios.m
     // front_web_attach): a touch on no HUD control goes through to it
@@ -825,9 +844,10 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         CGFloat h = [self.editBar systemLayoutSizeFittingSize:CGSizeMake(w, 0)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
-        CGFloat top = 44;
-        if (self.separatedControls)   // below the gear circle, which sits higher in the controls rect
-            top = MAX(top, CGRectGetMaxY([self rectForName:@"Gear" in:safe]) - CGRectGetMinY(safe) + 8);
+        // Below the gear circle in every layout (its bottom is the
+        // classic hit circle's: 22u + MAX(24u, 22), past 44 at pad
+        // 100+), or the panel covers the gear it must not block.
+        CGFloat top = MAX(44, CGRectGetMaxY([self rectForName:@"Gear" in:safe]) - CGRectGetMinY(safe) + 8);
         CGFloat y = CGRectGetMinY(safe) + MIN(top, MAX(8, safe.size.height - h - 8));
         self.editBar.frame = CGRectMake(CGRectGetMidX(safe) - w / 2, y, w, h);
         [self bringSubviewToFront:self.editBar];

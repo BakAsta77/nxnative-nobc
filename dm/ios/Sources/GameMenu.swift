@@ -131,13 +131,17 @@ private func cheatsMenu() -> UIMenu {
                 // toggles in the engine (and a pair's other half flips),
                 // and mirroring only this row left the launcher's saved
                 // state disagreeing with the engine, so the next Play
-                // rewrote <build>.enabled and undid the restore.
+                // rewrote <build>.enabled and undid the restore. One
+                // batch: row-by-row mirroring re-decoded/re-encoded the
+                // whole custom-cheat JSON per row on the main thread.
+                var states: [(name: String, on: Bool)] = []
                 for j in 0..<max(0, Int(dm_cheats_ncheats())) {
                     if dm_cheat_flags_at(Int32(j)) & (16 | 2 | 4) != 0 { continue }
                     if dm_cheat_kind_at(Int32(j)) != 0 { continue }
-                    SwordCheats.noteEngineToggle(name: String(cString: dm_cheat_name_at(Int32(j))),
-                                                 on: dm_cheat_on_at(Int32(j)) != 0)
+                    states.append((name: String(cString: dm_cheat_name_at(Int32(j))),
+                                   on: dm_cheat_on_at(Int32(j)) != 0))
                 }
+                SwordCheats.noteEngineToggles(states)
             }
             action.subtitle = subtitle
             cheatRows.append(action)
