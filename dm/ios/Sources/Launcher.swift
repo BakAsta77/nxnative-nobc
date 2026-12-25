@@ -88,7 +88,7 @@ private final class LauncherGIFView: UIImageView {
     }
     private func gifData() -> Data? {
         switch choice {
-        case "greninja": return LauncherGIFData.greninjaData
+        case "greninja": return Data(base64Encoded: (LauncherGIFGreninjaData.chunks + LauncherGIFGreninjaData2.chunks).joined())
         case "custom": return (try? Data(contentsOf: Self.customURL)) ?? LauncherGIFData.data
         default: return LauncherGIFData.data
         }
