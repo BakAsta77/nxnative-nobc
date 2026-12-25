@@ -75,28 +75,44 @@ struct ModStore {
         }.sorted { $0.compare($1, options: .literal) == .orderedAscending }
     }
 
-    func load() throws -> ModState { try loadRecovering().state }
+    /// Plain load for the mutating operations. A recovery here must
+    /// never be silent: the toggle/preset/install/delete that tripped
+    /// over the corrupt file is aborted with the recovery notice
+    /// (presets/undo are already gone in the reset state), and the
+    /// player retries the action knowingly against the reset state.
+    func load() throws -> ModState {
+        let result = try loadRecovering()
+        if let notice = result.notice { throw ModError(notice + " Nothing was changed; try again.") }
+        return result.state
+    }
 
-    /// Load, recovering from a corrupt/unreadable .manager.json instead
+    /// Load, recovering from a corrupt .manager.json instead
     /// of bricking the Mods sheet (every load threw, so Import stayed
     /// disabled and there was no way back). The bad file is moved aside
     /// as .manager.json.corrupt-<id> (kept for inspection, ignored by
     /// folders()), state resets to the installed mods all switched
     /// OFF, and that fresh state is written at once so the next load
     /// does not re-enable everything as "new" mods. The returned
-    /// notice is for the sheet to show once; load() discards it.
+    /// notice is for the sheet to show once; load() turns it into an error.
     func loadRecovering() throws -> (state: ModState, notice: String?) {
         let names = try folders()
         var state = ModState()
         var notice: String? = nil
         var recovered = false
+        var corruptBackup: URL? = nil
         if fm.fileExists(atPath: stateURL.path) {
+            // A read failure (permissions, transient I/O) is not
+            // corruption: surface it and leave the file -- and the
+            // presets/undo in it -- untouched instead of wiping them.
+            // Only bytes that were read but do not decode recover.
+            let data = try Data(contentsOf: stateURL)
             do {
-                state = try JSONDecoder().decode(ModState.self, from: Data(contentsOf: stateURL))
+                state = try JSONDecoder().decode(ModState.self, from: data)
             } catch {
                 recovered = true
                 let backup = root.appendingPathComponent(".manager.json.corrupt-\(UUID().uuidString)")
                 if (try? fm.moveItem(at: stateURL, to: backup)) != nil {
+                    corruptBackup = backup
                     notice = "The mod settings file was corrupt, so it was backed up as \(backup.lastPathComponent) and reset. Installed mods are kept and switched off; turn on the ones you want."
                 } else {
                     // Could not move it aside: overwriting it with the
@@ -123,7 +139,28 @@ struct ModStore {
             p.selection.enabled = p.selection.order.filter { p.selection.enabled.contains($0) }
             return p
         }
-        if recovered { try? write(state) }   // persist the reset; failure still returns a usable state
+        if recovered {
+            // Persist the reset before returning. If the write fails
+            // (disk full) and the corrupt file was moved aside, the
+            // next load would see no state file and auto-enable every
+            // installed mod as "new" -- the opposite of the all-off
+            // notice. Fall back to a direct (non-atomic) write, then
+            // put the corrupt file back so the next load retries the
+            // recovery instead, and report the failure.
+            do { try write(state) } catch {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let direct = (try? encoder.encode(state)).flatMap {
+                    try? $0.write(to: stateURL)
+                }
+                if direct == nil {
+                    if let corruptBackup, !fm.fileExists(atPath: stateURL.path) {
+                        try? fm.moveItem(at: corruptBackup, to: stateURL)
+                    }
+                    throw ModError("The mod settings file was corrupt, but the reset could not be saved (\(error.localizedDescription)). Free up space and reopen Game Mods; no mods were changed.")
+                }
+            }
+        }
         return (state, notice)
     }
 

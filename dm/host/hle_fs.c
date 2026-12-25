@@ -616,7 +616,13 @@ static int path_component(char *parent, size_t n, const char *name, int create, 
 // opening it could only fail or create its target, possibly outside the mount). ELOOP for an
 // escape, so it reads as a guest error and never poisons a save transaction. Callers hold
 // PATH_LOCK through the operation on the path, so the link cannot be swapped in between.
-static int path_contained(const char *root, char *out, int link) {
+// allow_escape (read-only mounts and mod overlay roots only): a symlink the user placed in a
+// mod folder pointing at a file elsewhere is theirs to read through -- the guest has no way
+// to create a link, and a read cannot leave the mount changed -- so it is followed, as the
+// archive member walk (FTS_LOGICAL in vf_build_pair) already followed it. Writable mounts
+// (save/sdmc/cache/temp) stay contained: a link inside a save must not let guest writes
+// escape the transaction's working tree. A dangling link or a loop is still refused either way.
+static int path_contained(const char *root, char *out, int link, int allow_escape) {
     if (!link) return 1;
     char *rc = realpath(root, NULL);
     if (!rc) return 0;
@@ -630,7 +636,7 @@ static int path_contained(const char *root, char *out, int link) {
     }
     if (!oc) { int e = errno; free(rc); errno = e; return 0; }
     size_t cl = strlen(rc);
-    int ok = !strcmp(oc, rc) || (cl == 1 && rc[0] == '/') || (!strncmp(oc, rc, cl) && oc[cl] == '/');
+    int ok = allow_escape || !strcmp(oc, rc) || (cl == 1 && rc[0] == '/') || (!strncmp(oc, rc, cl) && oc[cl] == '/');
     if (!ok) {
         static _Atomic int logged;
         if (atomic_fetch_add(&logged, 1) < 8) LOG("[RED] fs path %s resolves to %s, outside its mount root %s: refused", out, oc, rc);
@@ -656,7 +662,7 @@ static int root_path(const char *root, const char *rest, char *out, size_t n) {
         if (strcmp(part, ".") && !path_component(out, n, part, 0, 1, &link)) return 0;   // overlay roots are all RomFS, read-only
         rest = end;
     }
-    return path_contained(root, out, link);
+    return path_contained(root, out, link, 1);   // root_path serves only read-only overlay/base roots (above)
 }
 static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n) {
     char *roots = strdup(m->overlay);
@@ -727,7 +733,7 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
             if (strcmp(part, ".") && !path_component(out, n, part, create && !*next, g_mnt[i].immutable, &link)) return 0;
             rest = end;
         }
-        return path_contained(g_mnt[i].dir, out, link);
+        return path_contained(g_mnt[i].dir, out, link, g_mnt[i].ro);
     }
     errno = ENOENT; return 0;
 }
@@ -771,7 +777,7 @@ static void save_old_names(const char *from, const char *to) {
             size_t k = strcspn(s, "\\"); if (!k) break;
             memcpy(part, s, k); part[k] = 0; s += k;
             while (*s == '\\') s++;
-            ok = strcmp(part, ".") && strcmp(part, "..") && path_component(dst, sizeof dst, part, 1, 0, &link) && path_contained(to, dst, link);
+            ok = strcmp(part, ".") && strcmp(part, "..") && path_component(dst, sizeof dst, part, 1, 0, &link) && path_contained(to, dst, link, 0);
             if (ok && *s) {   // a folder on the way
                 if (!lstat(dst, &ds)) ok = S_ISDIR(ds.st_mode);
                 else ok = !mkdir(dst, 0755) && !set_guest_name(dst, part);
@@ -804,7 +810,7 @@ static int save_poison_path(const char *path, int e) {
 }
 // What the guest asked for cannot be done (missing, existing, wrong type, not empty, a bad name or argument): Horizon answers these too, and the working copy is unchanged.
 // Any other error (ENOSPC, EIO, EACCES, EMFILE...) is the host's, where Horizon's save storage never fails: the game does not check, and its next Commit would publish an incomplete save.
-static int fs_guest_error(int e) { return e == ENOENT || e == ENOTDIR || e == EEXIST || e == EISDIR || e == ENOTEMPTY || e == ENAMETOOLONG || e == EILSEQ || e == EINVAL || e == ELOOP || e == EFBIG; }   // guest-caused: never poison the save transaction for these
+static int fs_guest_error(int e) { return e == ENOENT || e == ENOTDIR || e == EEXIST || e == EISDIR || e == ENOTEMPTY || e == ENAMETOOLONG || e == EILSEQ || e == EINVAL || e == ELOOP || e == EFBIG || e == EFAULT; }   // EFAULT: the guest's own bad buffer (WriteFile), the working copy holds only the chunks that succeeded
 // The result of a failed change in a writable mount: a host error also refuses the save's next commit (the committed version stays, the front end is told).
 static Result save_path_error(const char *op, const char *path) {
     int e = errno;
@@ -1148,17 +1154,18 @@ HLE_FORCE("_ZN2nn2fs21CloseCacheStorageListENS0_22CacheStorageListHandleE", "fsp
 // A cache storage's size is the one it was created with (GetCacheStorageSize reports it, as Horizon does): CreateCacheStorage writes it beside the folder, <folder>.size = "<data> <journal>"
 // (the list skips that name). Creating one that exists keeps its record, as its size does not change; a folder with no record (made by MountCacheStorage, an older host or the player) gets none
 static const char *cache_size_path(int index, char *b, size_t n) { char d[1100]; snprintf(b, n, "%s.size", cache_dir(index, d, sizeof d)); return b; }
-static void cache_size_put(int index, int64_t size, int64_t journal) {
+static void cache_size_put(int index, int64_t size, int64_t journal, int fresh) {
     char p[1200], t[1300]; cache_size_path(index, p, sizeof p); snprintf(t, sizeof t, "%s.tmp", p);
-    if (!access(p, F_OK)) return;
+    if (!fresh && !access(p, F_OK)) return;   // an existing storage keeps its size; a just-created folder replaces a stale record a partial DeleteCacheStorage left
     FILE *f = fopen(t, "w"); int bad = !f || fprintf(f, "%lld %lld\n", (long long)size, (long long)journal) < 0;
     if (f && fclose(f)) bad = 1;
     if (bad || rename(t, p)) { LOG("[RED] fs cache storage %d: cannot record its size in %s (%s)", index, p, strerror(errno)); unlink(t); }
 }
 HLE_FORCE("_ZN2nn2fs18CreateCacheStorageEill", "fsp-srv; cache storage → host directory, its size recorded beside it", Result, h_fs_CreateCache, int index, int64_t size, int64_t journal) {
     char b[1100]; LOG("fs create cache storage %d (%lld bytes, journal %lld) → %s", index, (long long)size, (long long)journal, cache_dir(index, b, sizeof b));
-    if (mkdir(b, 0755) && errno != EEXIST) { LOG("[RED] fs create cache storage %d: %s", index, strerror(errno)); return RES_FAIL; }
-    cache_size_put(index, size, journal); return RES_OK;
+    int fresh = !mkdir(b, 0755);
+    if (!fresh && errno != EEXIST) { LOG("[RED] fs create cache storage %d: %s", index, strerror(errno)); return RES_FAIL; }
+    cache_size_put(index, size, journal, fresh); return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKci", "fsp-srv; cache storage → host directory", Result, h_fs_MountCache, const char *name, int index) {
     char b[1100]; cache_dir(index, b, sizeof b); mkdir(b, 0755); return mount_releasable(name, b, 0);
@@ -1172,15 +1179,25 @@ HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes
     for (int i = 0; i < g_nmnt; i++)
         if (!g_mnt[i].released && !strcmp(g_mnt[i].dir, dir)) return RES_TARGET_LOCKED;   // mounted: deleting under it corrupts the live mount
     struct stat st;
-    if (lstat(dir, &st)) return errno == ENOENT ? RES_PATH_NOT_FOUND : RES_FAIL;
-    if (!S_ISDIR(st.st_mode)) return RES_FAIL;
-    if (rm_tree(dir)) { LOG("[RED] fs delete cache storage %d: %s failed errno=%d", index, dir, errno); return RES_FAIL; }
     char sp[1100];
-    if (unlink(cache_size_path(index, sp, sizeof sp)) && errno != ENOENT) {
-        LOG("[RED] fs delete cache storage %d: size record %s failed errno=%d", index, sp, errno);
-        return RES_FAIL;
+    if (lstat(dir, &st)) {
+        if (errno != ENOENT) return RES_FAIL;
+        // The folder is already gone (an earlier delete removed it but failed on the size
+        // record): clear the stale record now, or the next CreateCacheStorage inherits it
+        if (unlink(cache_size_path(index, sp, sizeof sp)) && errno != ENOENT)
+            LOG("[RED] fs delete cache storage %d: stale size record %s failed errno=%d", index, sp, errno);
+        return RES_PATH_NOT_FOUND;
     }
-    return RES_OK;
+    if (!S_ISDIR(st.st_mode)) return RES_FAIL;
+    int bad = 0;
+    if (rm_tree(dir)) { LOG("[RED] fs delete cache storage %d: %s failed errno=%d", index, dir, errno); bad = 1; }
+    // The size record goes whenever the folder did, even when rm_tree reported a failure
+    // after removing it; while the folder remains its record stays (its size is still true)
+    if (lstat(dir, &st) && errno == ENOENT && unlink(cache_size_path(index, sp, sizeof sp)) && errno != ENOENT) {
+        LOG("[RED] fs delete cache storage %d: size record %s failed errno=%d", index, sp, errno);
+        bad = 1;
+    }
+    return bad ? RES_FAIL : RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
 // Stable per-user save paths (account_users.h). Unknown UIDs never fall back to user 1.
@@ -2030,6 +2047,8 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
         size_t tl = strlen(top);
         while (tl > 1 && top[tl - 1] == '/') top[--tl] = 0;
         char *argv[] = { top, NULL };
+        // FTS_LOGICAL on purpose: these are read-only mod folders, and a symlinked mod file/dir
+        // the user placed there is followed (path_contained's allow_escape), never written through
         FTS *f = fts_open(argv, FTS_LOGICAL | FTS_NOCHDIR, NULL); FTSENT *e;
         if (!f) continue;
         while ((e = fts_read(f))) {
@@ -2399,7 +2418,7 @@ static int txn_enter(const fh_snap *snap, const char *op, pthread_rwlock_t **gua
 HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request();
     SDK_HANDLE(h, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", Result (*)(size_t *, uint64_t, int64_t, void *, size_t), RES_FAIL, out, h, off, buf, sz);
     h = FH_IN(h);
-    if (!h) { *out = 0; return RES_FAIL; }   // null handle (e.g. a game keeping handle 0 after a failed open)
+    if (!h || off < 0) { *out = 0; return RES_FAIL; }   // null handle (a failed open) / a negative offset is a guest error, not a 0-byte success
     size_t got = 0; int reprep = 0, fd = -1; int64_t base = 0;
     vf_pair_t *vfp = NULL; int vf_is_arh = 0; char vf_lpath[600] = "";
     fh_snap snap __attribute__((cleanup(fh_snap_done))) = {.fd = -1};
@@ -2454,8 +2473,11 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
     fh_snap snap __attribute__((cleanup(fh_snap_done))) = {.fd = -1};
     if (!fh_acquire(h, &snap) || snap.kind != FH_KIND_FD) return RES_FAIL;
     int fd = snap.fd;
+    int append = (snap.mode & MODE_APPEND) != 0;
     // Guest errors are refused before any I/O and never poison the save transaction.
-    if (off < 0 || !(snap.mode & (MODE_WRITE | MODE_APPEND))) return RES_FAIL;
+    // Append mode ignores the offset entirely (write(2) on the O_APPEND descriptor), so a
+    // negative one is not an error there; a plain write still refuses it.
+    if ((off < 0 && !append) || !(snap.mode & (MODE_WRITE | MODE_APPEND))) return RES_FAIL;
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
     int stale = 0, txn = txn_enter(&snap, "WriteFile", &txn_guard, &stale);
     if (stale) return RES_FAIL;
@@ -2467,9 +2489,8 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
         if (g_save_kill_n && n == g_save_kill_n) { LOG("DM_TEST_KILL_AT: save write #%d, calling _exit (simulates being killed mid-write)", n); _exit(9); }
         if (g_save_fail_n && n == g_save_fail_n) { LOG("DM_TEST_FS_FAIL: save write #%d returns failure errno=%d", n, g_save_fail_e); errno = g_save_fail_e; save_poison_txn(txn, g_save_fail_e); return err_res("pwrite (injected)", "fd"); }
     }
-    int append = (snap.mode & MODE_APPEND) != 0;
     while (put < sz) {
-        uint64_t room = (uint64_t)(INT64_MAX - off) - put;   // chunk so off + put never overflows int64
+        uint64_t room = append ? UINT64_MAX : (uint64_t)(INT64_MAX - off) - put;   // chunk so off + put never overflows int64 (append: off unused, may be negative)
         size_t want = sz - put;
         if (!append && (uint64_t)want > room) want = (size_t)room;
         if (!want) { errno = EFBIG; return err_res("pwrite", "fd"); }
@@ -2669,7 +2690,7 @@ typedef struct {
     int mode;
 } dirh_t;
 // Live-directory registry, guarded by g_path_lock. The guest handle is a slot+generation
-// pair (tag bit 60, generation bits 17..59, slot bits 4..16; shifted left 4 so it stays
+// pair (tag bit 62, generation bits 17..59, slot bits 4..16; shifted left 4 so it stays
 // 16-byte aligned like the DirectoryAccessor pointer Horizon hands out, as FH_OUT does for
 // files), never the dirh_t pointer itself: a stale handle whose slot was closed and reused
 // for another directory carries the old generation and finds nothing, where the raw pointer
@@ -2677,7 +2698,11 @@ typedef struct {
 // read/close that one (ABA). A double-close, a forged handle, or a close racing a read on
 // another thread (readers hold g_path_lock) can likewise free nothing still in use.
 #define MAX_DIR_HANDLES 8192
-#define DIR_HANDLE(slot, gen) (((1ull << 56) | (((uint64_t)(gen) & 0x7ffffffffffull) << 13) | ((uint64_t)(slot) & 0x1fffu)) << 4)
+// Tag bit 58 (62 after the shift), distinct from the file table's bit 56 and the archive
+// handles' bit 57: with the same tag a directory handle decoded as a live file handle of a
+// different slot/generation (and vice versa), so a guest passing one type to the other's
+// API silently read or closed the wrong handle. Each decoder now rejects the other tags.
+#define DIR_HANDLE(slot, gen) (((1ull << 58) | (((uint64_t)(gen) & 0x7ffffffffffull) << 13) | ((uint64_t)(slot) & 0x1fffu)) << 4)
 static struct { dirh_t *h; uint64_t gen; } g_dirs[MAX_DIR_HANDLES];
 static uint64_t dir_register_locked(dirh_t *h) {   // g_path_lock held; the guest handle, or 0 when full
     for (int i = 0; i < MAX_DIR_HANDLES; i++) {
@@ -2691,7 +2716,7 @@ static uint64_t dir_register_locked(dirh_t *h) {   // g_path_lock held; the gues
 }
 static dirh_t *dir_lookup_locked(uint64_t hh) {   // g_path_lock held; the live entry, or NULL
     uint64_t raw = hh >> 4;
-    if ((raw >> 56) != 1 || (hh & 0xf)) return NULL;
+    if ((raw >> 58) != 1 || (hh & 0xf)) return NULL;   // exact tag: a file/archive handle finds no directory
     int slot = (int)(raw & 0x1fffu);
     uint64_t gen = (raw >> 13) & 0x7ffffffffffull;
     return g_dirs[slot].h && g_dirs[slot].gen == gen ? g_dirs[slot].h : NULL;

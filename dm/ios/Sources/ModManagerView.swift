@@ -16,6 +16,7 @@ struct ModManagerView: View {
     @State private var namingPreset = false
     @State private var presetName = ""
     @State private var opened: [String] = []
+    @State private var loadFailed = false
     private let store = ModStore.current
 
     // Same tokens as CheatManagerView so the two sheets read as one menu.
@@ -136,7 +137,13 @@ struct ModManagerView: View {
                         .frame(minHeight: 52)
                         .listRowBackground(panel)
                     }
-                    if state.order.isEmpty {
+                    if loadFailed {
+                        Button { reload() } label: {
+                            actionRow("exclamationmark.triangle", "Couldn't load mods", "Tap to try again.")
+                        }
+                        .frame(minHeight: 44)
+                        .listRowBackground(panel)
+                    } else if state.order.isEmpty {
                         actionRow("tray", "No installed mods", "Import a ZIP above to add one.")
                             .frame(minHeight: 44)
                             .listRowBackground(panel)
@@ -294,8 +301,24 @@ struct ModManagerView: View {
         do {
             let result = try store.loadRecovering()
             state = result.state
-            if let recovery = result.notice, notice == nil { notice = recovery }
-        } catch { notice = error.localizedDescription }
+            loadFailed = false
+            // Never suppress the recovery notice behind an earlier
+            // one: append it so the reset is always explained.
+            if let recovery = result.notice {
+                if let existing = notice, existing != recovery {
+                    notice = existing + "\n\n" + recovery
+                } else {
+                    notice = recovery
+                }
+            }
+        } catch {
+            // Clear stale state: toggles/presets left enabled against
+            // a state that no longer matches disk would write over
+            // whatever is actually there. Import stays available.
+            state = ModState()
+            loadFailed = true
+            notice = error.localizedDescription
+        }
     }
 
     private func run(_ action: () throws -> Void) {
@@ -325,8 +348,16 @@ struct ModManagerView: View {
                 catch { return error.localizedDescription }
             }.value
             busy = false
+            notice = nil
             reload()
-            notice = result ?? "Mod installed and enabled."
+            // Keep a recovery notice from reload() instead of
+            // overwriting it with the install result.
+            let outcome = result ?? "Mod installed and enabled."
+            if let existing = notice {
+                notice = outcome + "\n\n" + existing
+            } else {
+                notice = outcome
+            }
         }
     }
 

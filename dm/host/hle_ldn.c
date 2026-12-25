@@ -1099,12 +1099,20 @@ static void *ldn_sta_thread(void *raw) {
                 memcpy(&next, body, sizeof next);
                 ldn_sanitize_netinfo(&next, 0);
                 void *ev = NULL;
+                // Peer-eligibility lookup before mu: it refreshes the interface cache.
+                int advertised_ok = !next.ldn.nodes[0].ipv4 ||
+                    ldn_peer_allowed(ctx, htonl(next.ldn.nodes[0].ipv4));
                 pthread_mutex_lock(&ctx->mu);
-                // Like relay Sync: only the host we connected to may describe
-                // the group. A Sync naming another host (or impossible node
-                // counts) is dropped, never applied over the live roster.
-                if ((ctx->sta_host_n && next.ldn.nodes[0].ipv4 != ntohl(ctx->sta_host_n)) ||
-                    next.ldn.node_count > next.ldn.node_count_max) {
+                // Only the host we connected to may describe the group, and
+                // this Sync arrived on that host's TCP connection. Its
+                // advertised nodes[0] may still differ from the address we
+                // connected to when the host is multi-homed (advertised
+                // route-source vs the interface we reached), so accept a
+                // different advertised host only if it is itself an eligible
+                // on-link peer; impossible node counts are still dropped.
+                if (next.ldn.node_count > next.ldn.node_count_max ||
+                    (ctx->sta_host_n && next.ldn.nodes[0].ipv4 != ntohl(ctx->sta_host_n) &&
+                     !advertised_ok)) {
                     pthread_mutex_unlock(&ctx->mu);
                     continue;
                 }
@@ -1383,6 +1391,13 @@ static Result ldn_create_network_inner(ldn_ctx *ctx, const ldn_netcfg *cfg, cons
     if (relay) (void)dm_relay_start();
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
+    // A previous AP thread that exited on its own left state LDN_AP with its
+    // thread handle and wake pipe still held (ap_thread_valid). Reap it before
+    // creating sockets/pipe/thread below, or the new create overwrites and
+    // leaks both. ldn_stop_ap_locked joins even an exited thread and closes
+    // the pipe; it releases/retakes mu while joining.
+    if (ctx->ap_thread_valid) ldn_stop_ap_locked(ctx);
+    if (ctx->state != LDN_AP) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
 
     int tcp_fd = -1, udp_fd = -1;
     struct sockaddr_in bound = {0};
@@ -1532,7 +1547,14 @@ static Result ldn_destroy_network_inner(ldn_ctx *ctx) {
     uint32_t peers[LDN_MAX_CLIENTS];
     int npeers = 0;
     dm_host_mutex_lock(&ctx->mu);
-    if (ctx->state != LDN_AP_CREATED) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
+    // After a spontaneous AP-thread exit the state is already LDN_AP but the
+    // thread/pipe are still held: DestroyNetwork is the guest's cleanup call
+    // for the network it created, so accept it then (reaping thread/pipe)
+    // instead of INVALID_STATE stranding both until CloseAccessPoint.
+    if (ctx->state != LDN_AP_CREATED && !(ctx->state == LDN_AP && ctx->ap_thread_valid)) {
+        pthread_mutex_unlock(&ctx->mu);
+        return LDN_RES_INVALID_STATE;
+    }
     if (ctx->relay_ap) npeers = ldn_relay_ap_collect_peers(ctx, peers);
     ldn_stop_ap_locked(ctx);
     ctx->state = LDN_AP;
@@ -1592,12 +1614,12 @@ static Result ldn_scan_relay(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int
     (void)dm_relay_start();
     int total_ms = ctx->test_scan_ms > 0 ? ctx->test_scan_ms : 800;
     uint64_t start = ldn_now_ms(), next_probe = start;
-    pthread_mutex_lock(&ctx->mu);   // stale-cache guard: only replies to THIS scan count
-    // Clear every stamp, not just old ones: a reply from the previous scan in the
-    // same millisecond as this scan's start otherwise counted as fresh. Probes
-    // repeat every 200ms, so a live host answers again within this scan.
-    for (int i = 0; i < ctx->relay_scan_n; i++) ctx->relay_scan[i].at_ms = 0;
-    pthread_mutex_unlock(&ctx->mu);
+    // Stale-cache guard is the collect filter below (at_ms > start), not
+    // clearing stamps here: clearing emptied any concurrent scan's replies
+    // (two guest threads scanning at once each wiped the other's cache and
+    // both could return nothing). Probes repeat every 200ms over an 800ms
+    // scan, so a reply stamped in the same millisecond as start is safely
+    // excluded by the strict comparison and re-stamped by the next probe.
     int probes_sent = 0, send_err = 0;
     // Heap, not guest stack: 16 * sizeof(ldn_netinfo) is ~18 KB, more than a
     // small guest thread stack holds (the scan runs on the caller's thread).
@@ -1619,7 +1641,7 @@ static Result ldn_scan_relay(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int
     }
     pthread_mutex_lock(&ctx->mu);
     for (int i = 0; i < ctx->relay_scan_n && nfound < 16; i++)
-        if (ctx->relay_scan[i].at_ms && ctx->relay_scan[i].at_ms >= start) found[nfound++] = ctx->relay_scan[i].info;
+        if (ctx->relay_scan[i].at_ms > start) found[nfound++] = ctx->relay_scan[i].info;   // strict: see stale-cache note above
     pthread_mutex_unlock(&ctx->mu);
     int written = 0;
     for (int i = 0; i < nfound && written < max; i++)
@@ -1774,11 +1796,21 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
             ldn_netinfo ni;
             memcpy(&ni, body, sizeof ni);
             ldn_sanitize_netinfo(&ni, ntohl(from.sin_addr.s_addr));
-            // Like relay ScanResp: a reply may only advertise its sender as
-            // host. Without this any on-link peer could spoof a room whose
-            // nodes[0] points at a third party we then Connect to.
-            if (ni.ldn.nodes[0].ipv4 != ntohl(from.sin_addr.s_addr) ||
-                ni.ldn.node_count > ni.ldn.node_count_max) continue;
+            // A reply normally advertises its sender as host, but a multi-homed
+            // host (Wi-Fi + Ethernet/hotspot) advertises its route-source
+            // address while the ScanResp egresses another interface, so the
+            // source differs. Accept that only when the advertised host is
+            // itself an eligible on-link peer on the same interface as the
+            // sender: an off-link/third-party address we would then Connect
+            // to is still refused, as before.
+            if (ni.ldn.node_count > ni.ldn.node_count_max) continue;
+            if (ni.ldn.nodes[0].ipv4 != ntohl(from.sin_addr.s_addr)) {
+                uint32_t advertised_n = htonl(ni.ldn.nodes[0].ipv4);
+                unsigned adv_if = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(advertised_n);
+                unsigned src_if = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(from.sin_addr.s_addr);
+                if (!ctx->test_loopback && (!adv_if || adv_if != src_if)) continue;
+                if (ctx->test_loopback && !ldn_peer_allowed(ctx, advertised_n)) continue;
+            }
             int dup = 0;
             for (int i = 0; i < nfound; i++) {
                 if (found[i].id.session.high == ni.id.session.high &&
@@ -2015,14 +2047,18 @@ static Result ldn_get_netinfo(ldn_ctx *ctx, ldn_netinfo *out, ldn_node_update *u
     }
     *out = ctx->info;
     if (updates && update_count > 0) {
+        // There are only 8 nodes: never write past updates[7], whatever count
+        // the guest passes. Zeroing up to a guest-supplied update_count > 8
+        // wrote past a fixed 8-entry NodeLatestUpdate array.
         int n = update_count < 8 ? update_count : 8;
         for (int i = 0; i < n; i++) {
             memset(&updates[i], 0, sizeof updates[i]);
             updates[i].state_change = ctx->node_changes[i];
         }
-        for (int i = n; i < update_count; i++) memset(&updates[i], 0, sizeof updates[i]);
         // Clear only what was delivered: with update_count < 8 the rest stay
-        // pending for the next call instead of being silently dropped.
+        // pending for a later call with a larger count instead of being
+        // silently dropped. (Indices are per-node, so a partial delivery
+        // cannot be shifted; the guest asked for only the first n nodes.)
         memset(ctx->node_changes, 0, (size_t)n);
     }
     pthread_mutex_unlock(&ctx->mu);

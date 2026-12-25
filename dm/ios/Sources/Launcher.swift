@@ -66,6 +66,7 @@ private final class LauncherGIFView: UIImageView {
     private var source: CGImageSource?
     private var delays: [TimeInterval] = []
     private var index = 0
+    private var displayedIndex = 0   // frame actually on screen (a decode may be in flight)
     private var link: CADisplayLink?
     private var nextAt: CFTimeInterval = 0
     private var generation = 0   // bumped on release/stop: stale decodes are dropped
@@ -132,6 +133,8 @@ private final class LauncherGIFView: UIImageView {
         source = nil
         delays = []
         image = nil
+        index = 0
+        displayedIndex = 0
         decoding = false
         loading = false
     }
@@ -148,7 +151,13 @@ private final class LauncherGIFView: UIImageView {
         } else {
             link?.invalidate()
             link = nil
-            if !wantsAnimated, index != 0 { index = 0; showFrame(0) }
+            // Still means frame one on screen, not merely index 0: a
+            // non-first frame may be displayed or still decoding (its
+            // completion re-checks wantsAnimated and lands frame 0).
+            if !wantsAnimated {
+                index = 0
+                if displayedIndex != 0 { showFrame(0) }
+            }
         }
     }
 
@@ -190,6 +199,7 @@ private final class LauncherGIFView: UIImageView {
                 self.source = src
                 self.delays = delays
                 self.index = 0
+                self.displayedIndex = 0
                 if let first { self.image = first } else { self.showFrame(0) }
                 self.refresh()
             }
@@ -231,7 +241,14 @@ private final class LauncherGIFView: UIImageView {
             DispatchQueue.main.async {
                 guard let self, self.generation == gen else { return }
                 self.decoding = false
-                if let frame { self.image = frame }
+                // Animation was turned off while this frame decoded:
+                // a non-first frame must not land as the "still".
+                if !self.wantsAnimated, i != 0 {
+                    self.index = 0
+                    if self.displayedIndex != 0 { self.showFrame(0) }
+                    return
+                }
+                if let frame { self.image = frame; self.displayedIndex = i }
             }
         }
     }
@@ -519,6 +536,13 @@ private struct LauncherGIFRow: View {
 /// LANywhere Online Room: explicit Host (Generate Code in launcher; Play within the window below) vs Join (enter host's 6-letter code). Persists as
 /// launcher.DM_ROOM / launcher.DM_LANYWHERE / launcher.DM_ROOM_MODE;
 /// env.txt DM_ROOM/DM_NETWORK win.
+/// Result box for the bounded getaddrinfo in createHostRoom: the
+/// resolver thread writes it, the waiter reads it after the semaphore.
+private final class RoomResolveBox {
+    var res: UnsafeMutablePointer<addrinfo>? = nil
+    var code: Int32 = -1
+}
+
 private struct RoomCodeRow: View {
     @Binding var enabled: Bool
     @Binding var mode: String   // "host" | "join"
@@ -611,7 +635,11 @@ private struct RoomCodeRow: View {
                 if rest.hasPrefix(":"), rest.count > 1 { service = String(rest.dropFirst()) }
                 else if !rest.isEmpty { return }
                 host = String(host[host.index(after: host.startIndex)..<closeBracket])
-            } else if let colon = host.lastIndex(of: ":"), host.index(after: colon) < host.endIndex {
+            } else if host.filter({ $0 == ":" }).count == 1,
+                      let colon = host.lastIndex(of: ":"), host.index(after: colon) < host.endIndex {
+                // One colon: host:port. Several: a bare IPv6 address
+                // (port needs [addr]:port) -- splitting its last
+                // colon mangled it into a bogus host and service.
                 service = String(host[host.index(after: colon)...])
                 host = String(host[..<colon])
             }
@@ -620,14 +648,65 @@ private struct RoomCodeRow: View {
             hints.ai_family = AF_UNSPEC
             hints.ai_socktype = SOCK_STREAM
             hints.ai_protocol = IPPROTO_TCP
-            var res: UnsafeMutablePointer<addrinfo>? = nil
-            guard getaddrinfo(host, service, &hints, &res) == 0, let first = res else { return }
+            hints.ai_flags = AI_NUMERICSERV
+            // Numeric hosts (the default relay) never touch DNS.
+            var numeric = in_addr()
+            var numeric6 = in6_addr()
+            if inet_pton(AF_INET, host, &numeric) == 1 || inet_pton(AF_INET6, host, &numeric6) == 1 {
+                hints.ai_flags |= AI_NUMERICHOST
+            }
+            // getaddrinfo cannot be interrupted, and a hung resolver
+            // wedged "Creating..." forever: run it aside and give up
+            // after 5s (the blocked thread frees its result whenever
+            // it eventually returns; completion still fires once).
+            let box = RoomResolveBox()
+            let resolved = DispatchSemaphore(value: 0)
+            let hintsCopy = hints
+            DispatchQueue.global(qos: .userInitiated).async {
+                var h = hintsCopy
+                box.code = getaddrinfo(host, service, &h, &box.res)
+                resolved.signal()
+            }
+            let dnsWait = min(max(remainingMs(), 0), 5000)
+            if resolved.wait(timeout: .now() + .milliseconds(Int(dnsWait))) != .success {
+                // Timed out: do not touch box (the resolver thread
+                // owns it); a waiter frees the result if it lands.
+                DispatchQueue.global(qos: .utility).async {
+                    resolved.wait()
+                    if let late = box.res { freeaddrinfo(late) }
+                }
+                return
+            }
+            guard box.code == 0, let first = box.res else {
+                if let failed = box.res { freeaddrinfo(failed) }
+                return
+            }
             defer { freeaddrinfo(first) }
+            // Try IPv4 before IPv6 (stable within each family): a
+            // blackholed AAAA first used to eat the whole deadline
+            // before the working A record was attempted.
+            var addresses: [UnsafeMutablePointer<addrinfo>] = []
+            var walk: UnsafeMutablePointer<addrinfo>? = first
+            while let ai = walk { addresses.append(ai); walk = ai.pointee.ai_next }
+            func familyRank(_ ai: UnsafeMutablePointer<addrinfo>) -> Int {
+                if ai.pointee.ai_family == AF_INET { return 0 }
+                if ai.pointee.ai_family == AF_INET6 { return 1 }
+                return 2
+            }
+            addresses = addresses.enumerated()
+                .sorted { (familyRank($0.element), $0.offset) < (familyRank($1.element), $1.offset) }
+                .map { $0.element }
             var fd: Int32 = -1
-            var cur: UnsafeMutablePointer<addrinfo>? = first
-            while let ai = cur, fd < 0 {
-                cur = ai.pointee.ai_next
+            var addressIndex = 0
+            while fd < 0, addressIndex < addresses.count {
+                let ai = addresses[addressIndex]
+                addressIndex += 1
                 guard remainingMs() > 0 else { return }
+                // One address gets at most 2.5s while others remain,
+                // so a silent first address cannot starve the rest;
+                // the last address may use what is left.
+                let connectMs = addressIndex < addresses.count
+                    ? min(remainingMs(), 2500) : remainingMs()
                 let s = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
                 guard s >= 0 else { continue }
                 // A relay RST must surface as a send/recv error, not
@@ -642,7 +721,7 @@ private struct RoomCodeRow: View {
                 if connect(s, ai.pointee.ai_addr, ai.pointee.ai_addrlen) != 0 {
                     guard errno == EINPROGRESS else { close(s); continue }
                     var pfd = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
-                    guard poll(&pfd, 1, remainingMs()) > 0 else { close(s); continue }
+                    guard poll(&pfd, 1, connectMs) > 0 else { close(s); continue }
                     var err: Int32 = 0; var elen = socklen_t(MemoryLayout<Int32>.size)
                     guard getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) == 0, err == 0 else { close(s); continue }
                 }
@@ -659,8 +738,19 @@ private struct RoomCodeRow: View {
             // (a bare slot digit is not a name), else Banana.
             var name = getenv("DM_LANYWHERE_NICK").map { String(cString: $0) } ?? ""
             if name.isEmpty { name = getenv("DM_USER").map { String(cString: $0) } ?? "" }
-            if name.isEmpty || (name.count == 1 && name.first!.isNumber) { name = "Banana" }
-            while name.utf8.count > 31 { name.removeLast() }   // nick[32], NUL-padded; never split a scalar
+            // Backend lw_nick rejects only a single ASCII digit byte;
+            // Character.isNumber also rejects non-ASCII digits the
+            // backend keeps, so CREATE and RESUME nicks differed.
+            if name.isEmpty || (name.count == 1 && name.first! >= "0" && name.first! <= "9") { name = "Banana" }
+            // Truncate by scalar, not grapheme: removeLast() drops a
+            // whole ZWJ cluster, which could empty the nick entirely
+            // when one cluster exceeds 31 bytes.
+            var truncated = ""
+            for scalar in name.unicodeScalars {
+                if truncated.utf8.count + scalar.utf8.count > 31 { break }
+                truncated.unicodeScalars.append(scalar)
+            }
+            name = truncated.isEmpty ? "Banana" : truncated
             for (i, b) in name.utf8.enumerated() { nick[i] = b }
             frame += nick + [1]
             var sent = 0
@@ -699,6 +789,14 @@ private struct RoomCodeRow: View {
     @Binding var createFailed: Bool
     @Binding var hostExpired: Bool
     private let theme = LauncherTheme.current
+
+    private func refreshHostCode() {
+        if let fresh = RoomCodeRow.freshHostRoom() {
+            if hostCode != fresh.code { hostCode = fresh.code; createFailed = false; hostExpired = false }
+        } else if hostCode != nil {
+            hostCode = nil; hostExpired = true
+        }
+    }
 
     private var subtitle: String {
         if fixedByEnv { return "Set by env.txt (DM_ROOM)" }
@@ -774,15 +872,16 @@ private struct RoomCodeRow: View {
                 if mode == "host" {
                     Button {
                         creating = true; createFailed = false; hostExpired = false
-                        let wasEnabled = enabled
                         RoomCodeRow.createHostRoom { code in
                             creating = false
-                            // Late completion must not undo the player:
-                            // if they switched to Join, or turned the room
-                            // off while creating, keep their choice (the
-                            // code stays in defaults, fresh for hostWindow,
-                            // if they switch back in time).
-                            guard mode == "host", !(wasEnabled && !enabled) else { return }
+                            // Always record the result, even if the
+                            // player switched to Join or turned the
+                            // room off meanwhile: recording the code
+                            // does not undo their mode/enabled choice,
+                            // and dropping it left Play using a code
+                            // the UI never showed ("Generate a code"
+                            // subtitle over a live room). The expiry
+                            // task below still retires it on time.
                             hostCode = code; createFailed = code == nil; hostExpired = false
                             // No auto-enable: Generate is disabled while
                             // the room is OFF, so reaching here means the
@@ -863,7 +962,12 @@ private struct RoomCodeRow: View {
             }
             if hostCode == shown { hostCode = nil; hostExpired = true }
         }
-        .onAppear { if hostCode != nil, RoomCodeRow.freshHostRoom() == nil { hostCode = nil; hostExpired = true } }
+        .onAppear { refreshHostCode() }
+        // Switching back to Host / turning the room back on re-reads
+        // the saved room, so a code generated while on Join/OFF (or
+        // in the other panel) is the code shown and used.
+        .onChange(of: mode) { _, _ in refreshHostCode() }
+        .onChange(of: enabled) { _, _ in refreshHostCode() }
     }
 }
 
@@ -1488,6 +1592,7 @@ private struct LauncherView: View {
         // re-apply these overrides there so lanywhere/HUD/user choices win.
         launcherPlayOverrides = {
             SwordHUDRow.apply(choice: hud, fixedByEnv: hudFixed)
+            migrateCustomCheatNames()
             SwordCheats.apply()
             RoomCodeRow.apply(enabled: enabled, mode: mode, code: code, fixedByEnv: roomFixed)
             AccountUsers.applyToEnv()
@@ -1499,12 +1604,44 @@ private struct LauncherView: View {
 
 }
 
+/// Custom cheats imported before the name fix can carry names the
+/// engine cannot store (over 127 UTF-8 bytes, containing []{}, or
+/// colliding with a built-in/another custom): the written file and
+/// .enabled list then disagree with the saved names and toggles
+/// silently stop matching. Migrate the saved names once, here,
+/// before apply() writes them (the Cheats sheet is not the only
+/// path to Play). IDs and enabled state are preserved.
+private func migrateCustomCheatNames() {
+    var custom = SwordCheats.customCheats
+    guard !custom.isEmpty else { return }
+    var taken = Set(SwordCheats.catalogue.map { $0.name.lowercased() })
+    var changed = false
+    for i in custom.indices {
+        var name = custom[i].name.filter { !"[]{}".contains($0) && $0 != "\u{FEFF}" }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { name = "Imported cheat" }
+        name = SwordCheats.truncateName(name, maxBytes: SwordCheats.maxNameBytes)
+        if name.isEmpty { name = "Imported cheat" }
+        var suffix = 2
+        var unique = name
+        while taken.contains(unique.lowercased()) {
+            let tail = " (\(suffix))"
+            unique = SwordCheats.truncateName(name, maxBytes: SwordCheats.maxNameBytes - tail.utf8.count) + tail
+            suffix += 1
+        }
+        taken.insert(unique.lowercased())
+        if unique != custom[i].name { custom[i].name = unique; changed = true }
+    }
+    if changed { SwordCheats.customCheats = custom }
+}
+
 /// Saved choices that live outside launcher.json (HUD, cheats, Online
 /// Room, account), applied after model.apply() so the room's DM_NETWORK
 /// wins over the model's lan/off. Used at Play (via launcherPlayOverrides)
 /// and on every no-launcher start, so DM_LAUNCHER=0 does not skip them.
 private func applySavedOverrides(hudFixed: Bool, roomFixed: Bool) {
     SwordHUDRow.apply(choice: SwordHUDRow.saved, fixedByEnv: hudFixed)
+    migrateCustomCheatNames()
     SwordCheats.apply()
     RoomCodeRow.apply(enabled: RoomCodeRow.savedEnabled, mode: RoomCodeRow.savedMode,
                       code: RoomCodeRow.savedCode, fixedByEnv: roomFixed)

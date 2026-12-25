@@ -179,10 +179,22 @@ int main(void) {
         h_fs_CloseCacheList(l);
         CHECK(h_fs_DeleteCache(3) == RES_OK && h_fs_CacheSize(&size, &journal, 3) == RES_TARGET_NOT_FOUND, "cache storage size: deleting removes the storage");
         snprintf(c, sizeof c, "%s_cache3.size", temp); CHECK(access(c, F_OK), "cache storage size: deleting removes the record");
+        put(c, "111 222\n");   // a stale record a partial delete left beside no folder
+        CHECK(h_fs_CreateCache(3, 2 << 20, 1 << 20) == RES_OK && h_fs_CacheSize(&size, &journal, 3) == RES_OK && size == (2 << 20) && journal == (1 << 20), "cache storage size: a fresh folder replaces a stale record, not inherits it");
+        CHECK(h_fs_DeleteCache(3) == RES_OK, "cache storage size: deleting the recreated storage");
+        put(c, "111 222\n");
+        CHECK(h_fs_DeleteCache(3) == RES_PATH_NOT_FOUND && access(c, F_OK), "cache storage size: deleting an already-gone storage clears its stale record");
         CHECK(h_fs_MountCache("cachet", 4) == RES_OK && h_fs_CacheSize(&size, &journal, 4) == RES_OK && size == 256 << 20 && journal == 256 << 20, "cache storage size: no record, no default: 256 MB");
         const int64_t def[2] = {50 << 20, 1 << 20}; memcpy(nacp + 0x3170, def, sizeof def);
         f = fopen(control, "wb"); fwrite(nacp, 1, sizeof nacp, f); fclose(f); setenv("DM_ROMFS", rom, 1);
         CHECK(h_fs_CacheSize(&size, &journal, 4) == RES_OK && size == 50 << 20 && journal == 1 << 20, "cache storage size: no record: the control data's default");
+        {   // append mode ignores the WriteFile offset, a negative one included
+            uint64_t ah = 0; char got[16] = "";
+            CHECK(h_fs_CreateFile("cachet:/log", 0) == RES_OK && h_fs_OpenFile(&ah, "cachet:/log", MODE_APPEND) == RES_OK
+                  && h_fs_WriteFile(ah, -1, "hi", 2, NULL) == RES_OK, "append: a negative offset is ignored, the write lands at the end");
+            h_fs_CloseFile(ah);
+            CHECK(read_fs("cachet:/log", got, sizeof got) && !strcmp(got, "hi"), "append: the appended bytes read back (%s)", got);
+        }
         {   // one mount name for the cache storages in turn, unmounted in between (Taiko no Tatsujin: Rhythm Festival mounts index 1, unmounts, mounts index 2, all as "MyIndexCache")
             char got[16], f1[1300], f2[1300]; int before = g_nmnt;
             snprintf(c, sizeof c, "%s_cache11", temp); mkdir(c, 0755); snprintf(f1, sizeof f1, "%s/song", c); put(f1, "one");
@@ -399,6 +411,16 @@ int main(void) {
         int32_t t = -1; CHECK(h_fs_GetEntryType(&t, "rom:/data/b") == RES_OK && t == ENT_DIR && h_fs_GetEntryType(&t, "rom:/data/c") == RES_OK && t == ENT_FILE, "entry types");
         DirectoryEntry de[4]; int64_t cnt = 0;
         CHECK(h_fs_OpenDirectory(&h, "rom:/data", DIRMODE_DIR | DIRMODE_FILE) == RES_OK && h_fs_DirCount(&cnt, h) == RES_OK && cnt == 3, "a directory of 3 entries (%lld)", (long long)cnt);
+        {   // file and directory handles carry different tags: neither decodes as the other, and a negative ReadFile offset fails
+            uint64_t fh = 0; size_t nn = 9; int64_t fsz = 0;
+            CHECK(h_fs_OpenFile(&fh, "rom:/data/a", MODE_READ) == RES_OK, "cross-alias: a file beside the open directory");
+            CHECK(h_fs_ReadFile(&nn, fh, -1, b, 2) != RES_OK && nn == 0, "a negative ReadFile offset fails, not a 0-byte success");
+            nn = 9; CHECK(h_fs_ReadFile(&nn, h, 0, b, 2) != RES_OK && nn == 0, "cross-alias: a directory handle does not read as a file");
+            CHECK(h_fs_DirCount(&cnt, fh) != RES_OK, "cross-alias: a file handle does not count as a directory");
+            h_fs_CloseFile(h); h_fs_CloseDirectory(fh);
+            CHECK(h_fs_DirCount(&cnt, h) == RES_OK && cnt == 3 && h_fs_GetFileSize(&fsz, fh) == RES_OK && fsz == 5, "cross-alias: closing each as the other type closes neither");
+            h_fs_CloseFile(fh);
+        }
         CHECK(h_fs_ReadDirectory(&cnt, de, h, 4) == RES_OK && cnt == 3 && !strcmp(de[0].name, "a") && de[0].size == 5 && de[1].type == ENT_DIR && !strcmp(de[2].name, "c"), "lists a, b, c"); h_fs_CloseDirectory(h);
         CHECK(h_fs_OpenDirectory(&h, "rom:/", DIRMODE_FILE) == RES_OK && h_fs_ReadDirectory(&cnt, de, h, 4) == RES_OK && cnt == 0, "the file filter hides directories"); h_fs_CloseDirectory(h);
         CHECK(h_fs_OpenDirectory(&h, "rom:/data/b", DIRMODE_DIR | DIRMODE_FILE) == RES_OK && h_fs_DirCount(&cnt, h) == RES_OK && cnt == 0, "an empty directory"); h_fs_CloseDirectory(h);

@@ -261,8 +261,16 @@ enum SwordCheats {
             func nybble(_ word: String, _ i: Int) -> Character { word[word.index(word.startIndex, offsetBy: i)] }
             var i = 0
             var outsideHeap = false
+            // Register-addressed stores (6, and A with offset type 0-2) name no region:
+            // the address is whatever the register holds. Track the registers this walk
+            // can prove hold a literal (set by 4, a loop counter, arithmetic on one):
+            // storing through one of those is an absolute-address write, outside the
+            // heap. A register loaded from memory (5, the usual pointer chase into a
+            // heap object) is not flagged, so ordinary heap pointer codes stay quiet.
+            var regLiteral = [Bool](repeating: false, count: 16)
             while i < words.count {
                 let w = words[i]
+                func reg(_ n: Int) -> Int { Int(String(nybble(w, n)), radix: 16) ?? 0 }
                 let length: Int
                 switch nybble(w, 0) {
                 case "0":   // 0TMR00AA …: store, region M at nybble 2
@@ -270,22 +278,42 @@ enum SwordCheats {
                     length = nybble(w, 1) == "8" ? 4 : 3
                 case "1": length = nybble(w, 1) == "8" ? 4 : 3
                 case "2", "8": length = 1
-                case "3": length = nybble(w, 1) == "0" ? 2 : 1
-                case "4", "6": length = 3
-                case "5", "7": length = 2
-                case "9": length = nybble(w, 5) != "0" ? (nybble(w, 1) == "8" ? 3 : 2) : 1
-                case "A":   // ATSRIOxa: store reg; offset type O (nybble 5) >= 3 names region x (nybble 6)
+                case "3":   // 300R0000 loop start: R is the counter
+                    if nybble(w, 1) == "0" { regLiteral[reg(3)] = true }
+                    length = nybble(w, 1) == "0" ? 2 : 1
+                case "4":   // 400R0000: R = the literal that follows
+                    regLiteral[reg(3)] = true
+                    length = 3
+                case "5":   // 5TMR…: R = a value loaded from memory (a chased pointer)
+                    regLiteral[reg(3)] = false
+                    length = 2
+                case "6":   // 6T0RIor0: store a literal at reg[R] (+ reg[x])
+                    if regLiteral[reg(3)] { outsideHeap = true }
+                    length = 3
+                case "7": length = 2   // arithmetic on R in place: provenance unchanged
+                case "9":   // 9TCRSIs0: R = reg[S] op operand
+                    regLiteral[reg(3)] = regLiteral[reg(4)]
+                    length = nybble(w, 5) != "0" ? (nybble(w, 1) == "8" ? 3 : 2) : 1
+                case "A":   // ATSRIOxa: store reg; offset type O (nybble 5) >= 3 names region x (nybble 6), 0-2 address through reg[R]
                     let o = nybble(w, 5)
-                    if o == "3" || o == "4" || o == "5", nybble(w, 6) != "1" { outsideHeap = true }
-                    length = (o == "2" || o == "4" || o == "5") ? 2 : 1
+                    if o == "3" || o == "4" || o == "5" {
+                        if nybble(w, 6) != "1" { outsideHeap = true }
+                    } else if o == "0" || o == "1" || o == "2" {
+                        if regLiteral[reg(3)] { outsideHeap = true }
+                    }
+                    length = o == "2" || o == "4" || o == "5" ? 2
+                        : o == "0" || o == "1" || o == "3" ? 1 : 0   // O > 5: engine refuses it; stop, don't guess
                 case "C":
                     switch nybble(w, 1) {
-                    case "0":
+                    case "0":   // C0TcSX..: operand type X (nybble 5) is 0-5 in the engine
                         let o = nybble(w, 5)
-                        length = (o == "0" || o == "2") ? 2
-                            : o == "4" ? (nybble(w, 2) == "8" ? 3 : 2) : 1
+                        length = o == "0" || o == "2" ? 2
+                            : o == "4" ? (nybble(w, 2) == "8" ? 3 : 2)
+                            : o == "1" || o == "3" || o == "5" ? 1 : 0   // X > 5: invalid, stop rather than walk it as length 1
                     case "4": length = 3
-                    case "1", "2", "3": length = 1
+                    case "1", "2", "3":   // saved/static registers: provenance unknown again
+                        regLiteral = [Bool](repeating: false, count: 16)
+                        length = 1
                     default: length = 0   // unknown: engine refuses it; stop, don't guess
                     }
                 default: length = 0
@@ -385,11 +413,39 @@ enum SwordCheats {
             .appendingPathComponent("cheats", isDirectory: true)
     }
 
+    /// Pre-fix imported names can exceed 127 UTF-8 bytes, contain
+    /// []{}, or collide; migrate saved names before any apply()
+    /// writes them (sheet, Play, and no-launcher paths alike).
+    static func migrateCustomNames() {
+        var custom = customCheats
+        guard !custom.isEmpty else { return }
+        var taken = Set(catalogue.map { $0.name.lowercased() })
+        var changed = false
+        for i in custom.indices {
+            var name = custom[i].name.filter { !"[]{}".contains($0) && $0 != "\u{FEFF}" }
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty { name = "Imported cheat" }
+            name = truncateName(name, maxBytes: maxNameBytes)
+            if name.isEmpty { name = "Imported cheat" }
+            var suffix = 2
+            var unique = name
+            while taken.contains(unique.lowercased()) {
+                let tail = " (\(suffix))"
+                unique = truncateName(name, maxBytes: maxNameBytes - tail.utf8.count) + tail
+                suffix += 1
+            }
+            taken.insert(unique.lowercased())
+            if unique != custom[i].name { custom[i].name = unique; changed = true }
+        }
+        if changed { customCheats = custom }
+    }
+
     /// A cheat file the player put there themselves (no marker) is theirs:
     /// never overwrite it. Returns false when such a file is in the way.
     @discardableResult
     static func apply() -> Bool {
         guard isSword else { return true }
+        migrateCustomNames()
         let fm = FileManager.default
         let file = folder.appendingPathComponent("\(buildID).txt")
         // Only the head is read: our file starts with the marker, and a

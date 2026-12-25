@@ -59,6 +59,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 @property (nonatomic) UITouch *dragTouch;
 @property (nonatomic) CGPoint dragGrab; // centre - touch point
 @property (nonatomic) UIView *editBar;
+@property (nonatomic) UIScrollView *editScroll;
+@property (nonatomic) UIStackView *editCol;
 @property (nonatomic) UIStackView *editBody;
 @property (nonatomic) UIStackView *editSliders; // side by side wide, stacked narrow (layoutSubviews)
 @property (nonatomic) UIStackView *editFoot;    // stick segment + buttons, ditto
@@ -78,6 +80,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 @property (nonatomic) NSArray<NSNumber *> *stickHome;
 @property (nonatomic) UIImpactFeedbackGenerator *touchFeedback; // press-edge haptic, mirrors DmGamepad classic HUD
 @property (nonatomic) BOOL ignoreSaved; // DM_SAVED_CHOICES=0: defaults for this run, saved HUD choices left alone (as DmGamepad.m)
+@property (nonatomic) NSTimer *padWatch; // polls dm_pad_scale: the classic Size setting resizes the gear, nothing invalidated this view
+@property (nonatomic) int lastPadScale;
 - (void)syncEditControls;
 - (NSDictionary *)posSnapshot;
 - (void)cancelEditing;
@@ -113,8 +117,32 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         _pinch.cancelsTouchesInView = NO;
         _pinch.delaysTouchesEnded = NO;
         [self addGestureRecognizer:_pinch];
+        _lastPadScale = dm_pad_scale();
     }
     return self;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self.padWatch invalidate];
+    self.padWatch = nil;
+    if (!self.window) return;
+    self.lastPadScale = dm_pad_scale();
+    // The classic pad Size (80/100/120) is changed from the in-game
+    // menu over this HUD; hit-testing reads dm_pad_scale() live but
+    // the drawn gear kept the old size until some other redraw.
+    // Poll cheaply while on screen and redraw only on a change
+    // (NSUserDefaults notification misses DM_SAVED_CHOICES=0 runs,
+    // where the size is not persisted).
+    __weak DmSwordHUDView *w = self;
+    self.padWatch = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+        int scale = dm_pad_scale();
+        if (scale != w.lastPadScale) {
+            w.lastPadScale = scale;
+            [w setNeedsLayout];
+            [w setNeedsDisplay];
+        }
+    }];
 }
 
 #pragma mark - Layout storage
@@ -225,6 +253,19 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         CGFloat hitR = MAX(15 * u * 1.6, 22);
         CGPoint c = CGPointMake(CGRectGetMidX(safe),
                                 CGRectGetMinY(safe) + MAX(22 * u, self.separatedControls ? 14 : 0));
+        // Narrow portrait: the 22pt floor overlaps the visible
+        // Sword -/+ circles, and hitTest lets the whole gear circle
+        // fall through to the classic menu, so tapping the inner
+        // edge of -/+ opened the menu instead. Cap the drawn/hit
+        // radius clear of -/+ (the classic button underneath keeps
+        // its own radius; this HUD simply claims the overlap ring
+        // for -/+ picking). 12pt floor keeps the gear tappable.
+        for (NSString *side in @[@"Minus", @"Plus"]) {
+            CGRect r = [self rectForName:side in:safe];
+            CGFloat allowed = hypot(c.x - CGRectGetMidX(r), c.y - CGRectGetMidY(r))
+                              - r.size.width / 2 - 2;
+            hitR = MIN(hitR, MAX(allowed, 12));
+        }
         return CGRectMake(c.x - hitR, c.y - hitR, hitR * 2, hitR * 2);
     }
     // Separated (this view is DmLayout.controls, below the picture): cap the
@@ -544,12 +585,29 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[head, _editBody]];
     col.axis = UILayoutConstraintAxisVertical; col.spacing = 4;
     col.translatesAutoresizingMaskIntoConstraints = NO;
-    [bar addSubview:col];
+    // Scrollable body: in a short separated strip the full panel is
+    // taller than the strip, and an unclamped height pushed
+    // Done/Cancel past the safe rect, untouchable. layoutSubviews
+    // clamps the panel into the safe rect and this scroll view
+    // keeps every control reachable.
+    _editCol = col;
+    UIScrollView *scroll = [UIScrollView new];
+    _editScroll = scroll;
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.showsVerticalScrollIndicator = YES;
+    scroll.alwaysBounceVertical = NO;
+    [bar addSubview:scroll];
+    [scroll addSubview:col];
     [NSLayoutConstraint activateConstraints:@[
-        [col.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
-        [col.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
-        [col.topAnchor constraintEqualToAnchor:bar.topAnchor constant:8],
-        [col.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-8]]];
+        [scroll.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+        [col.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:16],
+        [col.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-16],
+        [col.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:8],
+        [col.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-8],
+        [col.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32]]];
     _editBar = bar;
     [self addSubview:bar];
     [self syncEditControls];
@@ -833,8 +891,14 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     // pinched -- the centred panel used to swallow joystick touches.
     if (self.editing && self.editBar && !self.editBar.hidden &&
         CGRectContainsPoint(self.editBar.frame, point) &&
-        ![self view:self.editBar containsControlAt:point])
+        ![self view:self.editBar containsControlAt:point]) {
+        // Short strip: the panel content is taller than its clamped
+        // frame and must scroll to Done/Cancel, so the scroll view
+        // takes background touches then; otherwise pass through.
+        if (self.editScroll.contentSize.height > self.editScroll.bounds.size.height + 1)
+            return [super hitTest:point withEvent:event];
         return self;
+    }
     // The gear circle is a window onto DmGamepad.m's classic menu button
     // underneath (front_ios.m attaches this HUD above the pad; the gear
     // rect is that button's centre and hit radius, rectForName): let
@@ -877,13 +941,19 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
             self.editFoot.axis = axis;
             self.editFoot.alignment = narrow ? UIStackViewAlignmentFill : UIStackViewAlignmentCenter;
         }
-        CGFloat h = [self.editBar systemLayoutSizeFittingSize:CGSizeMake(w, 0)
+        // Measure the content column, not the bar: the scroll view
+        // deliberately does not size the bar to its content.
+        CGFloat h = [self.editCol systemLayoutSizeFittingSize:CGSizeMake(MAX(w - 32, 1), 0)
             withHorizontalFittingPriority:UILayoutPriorityRequired
-            verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
+            verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height + 16;
         // Below the gear circle in every layout (its bottom is the
         // classic hit circle's: 22u + MAX(24u, 22), past 44 at pad
         // 100+), or the panel covers the gear it must not block.
         CGFloat top = MAX(44, CGRectGetMaxY([self rectForName:@"Gear" in:safe]) - CGRectGetMinY(safe) + 8);
+        // Clamp the height into the safe rect (short strip: the
+        // panel scrolls, see buildEditBar) instead of letting the
+        // bottom -- Done/Cancel -- fall past it and over the gear.
+        h = MIN(h, MAX(safe.size.height - 16, 1));
         CGFloat y = CGRectGetMinY(safe) + MIN(top, MAX(8, safe.size.height - h - 8));
         self.editBar.frame = CGRectMake(CGRectGetMidX(safe) - w / 2, y, w, h);
         [self bringSubviewToFront:self.editBar];

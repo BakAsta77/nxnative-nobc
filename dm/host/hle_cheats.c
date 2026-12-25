@@ -998,21 +998,50 @@ static void note_settle(cheat_t *c) {
 // Execute, which only runs when the program has words). The lock is never waited for: a pass that arrives while a menu
 // operation or another pass runs is simply skipped (the next frame / tick applies again). The master switch stops
 // everything; safe mode holds the masters back too; a "set" cheat turns itself off after its pass
+// Where each half of the next pass starts when the aggregate budget ran out mid-half: the
+// truncated cheat goes first next pass and the half wraps, so the same early cheats cannot
+// starve the later ones every pass. A pass that fits the budget leaves both at 0 and the
+// next pass is the reference's plain file order again (registers are shared across cheats,
+// so rotation happens only after a truncation, when that order already did not complete).
+// g_plain_starved: the masters alone spent the budget, so the next pass reserves half of
+// it for the plain cheats instead of letting the masters take it all again. Under g_lock.
+static int g_pass_cursor[2], g_plain_starved;
 static void cheats_pass(void) {
     if (!atomic_load(&g_active) || !atomic_load(&g_master)) return;
     if (pthread_mutex_trylock(&g_lock)) return;
     if (!atomic_load(&g_master)) { pthread_mutex_unlock(&g_lock); return; }   // switched off while this pass waited for the lock
     int fired = 0, ran = 0, spent = 0;
+    int start[2] = { g_pass_cursor[0], g_pass_cursor[1] };
+    g_pass_cursor[0] = g_pass_cursor[1] = 0;
+    int reserve = 0;
+    if (g_plain_starved) for (int i = 0; i < g_ncheat && !reserve; i++) reserve = pass_runs(&g_cheat[i], 1);
     g_held = dm_cheats_keys();
-    g_vm_budget = VM_PASS_STEP_CAP;
+    g_vm_budget = reserve ? VM_PASS_STEP_CAP / 2 : VM_PASS_STEP_CAP;
     memset(g_reg, 0, sizeof g_reg); memset(g_saved, 0, sizeof g_saved);   // the reference's once-per-pass ResetState (the loop tops: per cheat, in vm_run)
-    for (int half = 0; half < 2 && !spent; half++) for (int i = 0; i < g_ncheat && !spent; i++) {
-        cheat_t *c = &g_cheat[i];
-        if (!pass_runs(c, half)) continue;
-        c->pass_fail = 0;
-        if (c->nd) nd_step(c); else { spent = vm_run(c) == -2; ran = 1; }
-        note_settle(c);
-        if ((c->once || c->restore_once) && half) { c->on = 0; c->restore_once = 0; fired = 1; }
+    for (int half = 0; half < 2; half++) {
+        int half_spent = 0;
+        for (int k = 0; k < g_ncheat && !half_spent; k++) {
+            int i = g_ncheat ? (start[half] + k) % g_ncheat : 0;
+            cheat_t *c = &g_cheat[i];
+            if (!pass_runs(c, half)) continue;
+            c->pass_fail = 0;
+            int rc = 0;
+            if (c->nd) nd_step(c); else { rc = vm_run(c); ran = 1; }
+            note_settle(c);
+            if (rc == -2) {   // truncated by the aggregate budget: retry first next pass, and a one-pass cheat stays on until it has actually run in full
+                half_spent = spent = 1;
+                g_pass_cursor[half] = i;
+            } else if ((c->once || c->restore_once) && half && !(rc == -1 && !c->dead && !c->broken)) {
+                // rc == -1 without dead/broken is a region wait (heap not open yet): the cheat
+                // applied nothing, so a one-pass cheat waits for a later pass instead of firing empty
+                c->on = 0; c->restore_once = 0; fired = 1;
+            }
+        }
+        if (!half) {
+            g_plain_starved = half_spent;
+            if (reserve) g_vm_budget += VM_PASS_STEP_CAP - VM_PASS_STEP_CAP / 2;   // the plain half's reserved slice, spent masters or not
+            if (half_spent && !reserve) break;   // no reserve was held: the plain cheats wait, and the next pass reserves for them
+        }
     }
     if (spent) {   // the aggregate cap: later cheats wait for the next pass, none is killed for it
         static int warned;
