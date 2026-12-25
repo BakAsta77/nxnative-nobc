@@ -308,10 +308,11 @@ void dm_rotation_set(const char *value) {
         UIWindowScene *ws = (UIWindowScene *)sc;
         for (UIWindow *w in ws.windows) for (UIViewController *vc = w.rootViewController; vc; vc = vc.presentedViewController) [vc setNeedsUpdateOfSupportedInterfaceOrientations];
         // UIKit turns a window whose orientation the new mask leaves out only when asked: a lock chosen while upright turns the screen at once
-        if (m && !(m & (1u << ws.effectiveGeometry.interfaceOrientation)))
-            NSString *nowCopy = @(now);
+        if (m && !(m & (1u << ws.effectiveGeometry.interfaceOrientation))) {
+            NSString *nowCopy = @(now);   // copied: `now` points into the environment, which a later rotation choice replaces before the handler runs
             [ws requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:m] errorHandler:^(NSError *e) {
                 LOG("front end: rotation %s: the window did not turn (%s)", nowCopy.UTF8String, e.localizedDescription.UTF8String); }];
+        }
     }
 }
 
