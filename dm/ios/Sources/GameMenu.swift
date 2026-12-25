@@ -110,7 +110,7 @@ private func cheatsMenu() -> UIMenu {
         if on && kind == 0 { onCount += 1 }
         let why = String(cString: dm_cheat_why_at(Int32(i)))
         let detail = SwordCheats.catalogue.first { $0.name == name }?.detail
-        let subtitle = kind == 1 ? "Master code, always on"
+        let subtitle: String? = kind == 1 ? "Master code, always on"
             : !why.isEmpty ? why.trimmingCharacters(in: .whitespaces)
             : flags & 32 != 0 ? "Apply once"
             : detail
