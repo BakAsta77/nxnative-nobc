@@ -74,6 +74,25 @@ private final class LauncherGIFView: UIImageView {
     var wantsAnimated = true {
         didSet { if wantsAnimated != oldValue { refresh() } }
     }
+    /// Which background to play: "camp" | "greninja" | "custom"
+    /// (LauncherGIFRow). Changing it drops the old source/frame and
+    /// loads the new one; frames still stream one at a time.
+    var choice = "camp" {
+        didSet { if choice != oldValue { release(); refresh() } }
+    }
+    /// Custom GIF imported by the player, copied into Documents so it
+    /// survives relaunches (LauncherGIFRow.importGIF).
+    static var customURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("launcher-background.gif")
+    }
+    private func gifData() -> Data? {
+        switch choice {
+        case "greninja": return LauncherGIFData.greninjaData
+        case "custom": return (try? Data(contentsOf: Self.customURL)) ?? LauncherGIFData.data
+        default: return LauncherGIFData.data
+        }
+    }
     private let decodeQueue = DispatchQueue(label: "launcher.gif.decode", qos: .userInitiated)
 
     override init(frame: CGRect) {
@@ -149,7 +168,7 @@ private final class LauncherGIFView: UIImageView {
                     self.loading = false
                 }
             }
-            guard let data = LauncherGIFData.data,
+            guard let data = self?.gifData(),
                   let src = CGImageSourceCreateWithData(data as CFData, nil) else { fail(); return }
             let count = CGImageSourceGetCount(src)
             guard count > 0 else { fail(); return }
@@ -232,16 +251,26 @@ private final class LauncherGIFView: UIImageView {
 
 private struct LauncherGIFBackground: UIViewRepresentable {
     let animated: Bool
+    let choice: String
 
     func makeUIView(context: Context) -> LauncherGIFView {
         let view = LauncherGIFView(frame: .zero)
+        view.choice = choice
         view.wantsAnimated = animated
         return view
     }
 
     func updateUIView(_ view: LauncherGIFView, context: Context) {
+        view.choice = choice
         view.wantsAnimated = animated
         view.refresh()
+    }
+
+    /// Take exactly the size SwiftUI proposes (the full screen, safe
+    /// area ignored by the caller) — never the GIF's intrinsic size,
+    /// which is what left dark bars at the edges.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: LauncherGIFView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
 
     static func dismantleUIView(_ view: LauncherGIFView, coordinator: ()) {
@@ -394,6 +423,95 @@ private struct LauncherAnimationRow: View {
             }
             Spacer(minLength: 8)
             Toggle("Launcher animation", isOn: $on).labelsHidden()
+        }
+    }
+}
+
+
+/// Launcher background GIF switcher (Sword): Camp (embedded), Greninja
+/// (embedded) or a GIF the player imports, copied to Documents and
+/// kept across launches. Choice persists immediately as
+/// launcher.gifChoice; the animation toggle / Reduce Motion still
+/// freeze it on frame one, and frames stream one at a time either way.
+private struct LauncherGIFRow: View {
+    @Binding var choice: String   // "camp" | "greninja" | "custom"
+    @State private var picking = false
+    @State private var note = ""
+    static var saved: String {
+        let v = UserDefaults.standard.string(forKey: "launcher.gifChoice") ?? "camp"
+        return ["camp", "greninja", "custom"].contains(v) ? v : "camp"
+    }
+    static var hasCustom: Bool {
+        FileManager.default.fileExists(atPath: LauncherGIFView.customURL.path)
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                RowLabel(icon: "photo.on.rectangle.angled", changed: choice != "camp",
+                         changedHelp: "Custom launcher background") {
+                    HStack(spacing: 6) {
+                        Text("Launcher background")
+                        InfoButton(title: "Launcher background",
+                                   text: "The animated GIF behind the launcher. Camp and Greninja are built in; Import GIF uses your own GIF file, kept on this iPhone. It fills the whole screen; turn Launcher animation off for a still frame.")
+                    }
+                    if !note.isEmpty {
+                        Text(note).font(.footnote).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button("Import GIF…") { picking = true }.lineLimit(1)
+            }
+            Picker("Launcher background", selection: $choice) {
+                Text("Camp").tag("camp")
+                Text("Greninja").tag("greninja")
+                Text("Custom").tag("custom")
+            }
+            .pickerStyle(.segmented)
+            .frame(minHeight: 44)
+            .onChange(of: choice) { _, v in
+                if v == "custom", !Self.hasCustom {
+                    note = "Import a GIF first — showing Camp until then."
+                } else {
+                    note = ""
+                }
+                UserDefaults.standard.set(v, forKey: "launcher.gifChoice")
+            }
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.gif]) { result in
+            switch result {
+            case .success(let url):
+                importGIF(url)
+            case .failure(let error):
+                let ns = error as NSError
+                if error is CancellationError || (ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) { return }
+                note = "That GIF could not be opened — try a different one."
+            }
+        }
+    }
+    private func importGIF(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), data.count <= 20 * 1024 * 1024,
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(src) > 0,
+              (CGImageSourceGetType(src) as String?) == UTType.gif.identifier else {
+            note = "That file is not a GIF under 20 MB — nothing changed."
+            return
+        }
+        do {
+            try data.write(to: LauncherGIFView.customURL, options: .atomic)
+        } catch {
+            note = "That GIF could not be saved — nothing changed."
+            return
+        }
+        note = "Custom GIF saved."
+        if choice == "custom" {
+            // Force the background view to reload the replaced file.
+            choice = "camp"
+            DispatchQueue.main.async { choice = "custom" }
+        } else {
+            choice = "custom"
         }
     }
 }
@@ -778,6 +896,7 @@ private struct LauncherView: View {
     @State private var card = "multiplayer"
     @State private var heroGlow = false   // slow Zacian glow pulse (transform/opacity only)
     @State private var animationOn = LauncherAnimationRow.saved
+    @State private var gifChoice = LauncherGIFRow.saved
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let theme = LauncherTheme.current
 
@@ -918,8 +1037,9 @@ private struct LauncherView: View {
                            startPoint: .topLeading, endPoint: .bottomTrailing)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if theme.heroArt {
-                // Full-bleed animated GIF background, dimmed on Settings so
-                // rows stay readable; scrims below keep text legible.
+                // Full-bleed animated GIF background at full opacity on Play
+                // (dimmed only on Settings): no scrim/glow overlays —
+                // those were the dark frame at the edges in V18.
                 // NOT .frame(width: size.width, …): `size` is the
                 // GeometryReader's safe-area size, so pinning the GIF to
                 // it left black bars outside the safe area (left/right
@@ -927,36 +1047,14 @@ private struct LauncherView: View {
                 // frame + ignoresSafeArea on the GIF itself makes the
                 // aspect-fill art cover the whole screen in both
                 // orientations, clipped, with no bars.
-                LauncherGIFBackground(animated: animationOn && !reduceMotion)
+                LauncherGIFBackground(animated: animationOn && !reduceMotion, choice: gifChoice)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea()
                     .clipped()
-                    .opacity(tab == "settings" ? 0.16 : 0.78)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                LinearGradient(colors: [theme.washBottom.opacity(0.88), theme.washBottom.opacity(0.35), .clear],
-                               startPoint: .leading, endPoint: .trailing)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(false)
-                Circle()
-                    .fill(RadialGradient(colors: [theme.secondary.opacity(0.30),
-                                                  theme.accent.opacity(0.12), .clear],
-                                         center: .center,
-                                         startRadius: 0, endRadius: min(size.width, size.height) * 0.5))
-                    .frame(width: min(size.width, size.height), height: min(size.width, size.height))
-                    .scaleEffect(heroGlow ? 1.08 : 0.96)
-                    .opacity((tab == "settings" ? 0.25 : 0.8) * (heroGlow ? 1 : 0.55))
-                    .position(x: size.width * 0.72, y: size.height * 0.42)
+                    .opacity(tab == "settings" ? 0.16 : 1)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-            LinearGradient(stops: [
-                .init(color: .black.opacity(0.45), location: 0),
-                .init(color: .clear, location: 0.28),
-                .init(color: .black.opacity(0.18), location: 0.62),
-                .init(color: .black.opacity(0.72), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
@@ -1048,6 +1146,8 @@ private struct LauncherView: View {
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.7))
             }
         }
+        // Legibility over the bright full-opacity GIF (no dark scrim).
+        .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
     }
 
     private var roomPanel: some View {
@@ -1060,9 +1160,9 @@ private struct LauncherView: View {
     }
 
     /// Multiplayer card sheet, like Game Mods / Cheats: the same
-    /// roomPanel (same bindings and env gating) as the inline panel, so
-    /// Host/Join, Generate Code, the code field and the toggle behave
-    /// identically in both places.
+    /// roomPanel (same bindings and env gating), so Host/Join,
+    /// Generate Code, the code field and the toggle all live here;
+    /// the home screen has no duplicate inline panel.
     private var multiplayerSheet: some View {
         NavigationStack {
             ScrollView {
@@ -1174,16 +1274,10 @@ private struct LauncherView: View {
         // capped and centred so iPad landscape does not stretch the cards.
         ScrollView {
             VStack(spacing: 12) {
-                if width < 700 {
-                    heroTitle(compact: true).frame(maxWidth: .infinity, alignment: .leading)
-                    roomPanel
-                } else {
-                    HStack(alignment: .bottom, spacing: 20) {
-                        heroTitle(compact: true).frame(width: min(340, width * 0.4), alignment: .leading)
-                        Spacer(minLength: 0)
-                        roomPanel.frame(width: min(368, width * 0.45))
-                    }
-                }
+                // No inline Online Room panel on the home screen: the
+                // Multiplayer card sheet is the only room entry (same
+                // shared room state/bindings), so home stays clean.
+                heroTitle(compact: true).frame(maxWidth: .infinity, alignment: .leading)
                 bottomCards(width: width)
             }
             .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 12)
@@ -1193,8 +1287,8 @@ private struct LauncherView: View {
     }
 
     /// Multiplayer card: open its sheet only. Opening must not
-    /// force-enable the Online Room — the toggle inside the sheet (or
-    /// the inline panel) is the player's explicit choice, and Play
+    /// force-enable the Online Room — the toggle inside the sheet
+    /// is the player's explicit choice, and Play
     /// with the room on but no code blocks with an alert.
     private func openMultiplayer() {
         showingMultiplayer = true
@@ -1206,7 +1300,6 @@ private struct LauncherView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 heroTitle()
-                roomPanel
                 bottomCards(width: width, compact: false)
             }
             .padding(.horizontal, 20).padding(.vertical, 16)
@@ -1250,6 +1343,7 @@ private struct LauncherView: View {
                         }
                         if theme.heroArt {
                             LauncherAnimationRow(on: $animationOn)
+                            LauncherGIFRow(choice: $gifChoice)
                         }
                     }
                     if PrewarmManifestUpdate.available || PrewarmUpload.available {
