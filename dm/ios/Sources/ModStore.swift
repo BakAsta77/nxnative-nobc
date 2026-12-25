@@ -86,7 +86,8 @@ struct ModStore {
         state.order = (oldOrder.filter { names.contains($0) } + names).filter { seen.insert($0).inserted }
         state.enabled = state.order.filter { state.enabled.contains($0) || !oldOrder.contains($0) }
         // Presets keep only mods still installed; order follows the preset, then any newer mods after.
-        state.presetList = state.presetList.map { preset in
+        var presetNames = Set<String>()
+        state.presetList = state.presetList.filter { presetNames.insert($0.name.lowercased()).inserted }.map { preset in
             var p = preset
             var kept = Set<String>()
             p.selection.order = (p.selection.order.filter { names.contains($0) } + state.order)
@@ -190,6 +191,7 @@ struct ModStore {
         var files: [(Entry, [String])] = []
         var prefix: String?
         var paths = Set<String>()
+        var totalBytes: UInt64 = 0
         for entry in archive {
             let parts = entry.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
             guard let index = parts.firstIndex(where: { $0.lowercased() == "romfs" }) else { continue }
@@ -211,6 +213,8 @@ struct ModStore {
                 throw ModError("The ZIP contains an unsupported file path.")
             }
             guard paths.insert(relative.joined(separator: "/")).inserted else { throw ModError("The ZIP contains duplicate files.") }
+            totalBytes += entry.uncompressedSize
+            guard files.count < 20000, totalBytes <= 4_000_000_000 else { throw ModError("The ZIP is too large to install.") }
             files.append((entry, relative))
         }
         guard !files.isEmpty else { throw ModError("No compatible romfs files were found in the ZIP.") }

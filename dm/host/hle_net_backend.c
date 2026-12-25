@@ -423,7 +423,7 @@ static int lw_tcp_send_frame(uint8_t type, const void *body, size_t len) {
     if (len) memcpy(frame + 3, body, len);
     size_t total = 3 + len, sent = 0;
     pthread_mutex_lock(&g_lw_tcp_send_lock);
-    pthread_mutex_lock(&g_lw_lock); int fd = g_lw_tcp; pthread_mutex_unlock(&g_lw_lock);
+    pthread_mutex_lock(&g_lw_lock); int fd = g_lw_tcp >= 0 ? dup(g_lw_tcp) : -1; pthread_mutex_unlock(&g_lw_lock);
     int rc = -1;
     uint64_t deadline = net_ms() + 2000;
     while (fd >= 0 && sent < total) {
@@ -438,6 +438,8 @@ static int lw_tcp_send_frame(uint8_t type, const void *body, size_t len) {
         break;
     }
     if (sent == total) rc = 0;
+    else if (sent > 0 && fd >= 0) shutdown(fd, SHUT_RDWR);   // partial frame: stream desynced, force reconnect
+    if (fd >= 0) close(fd);
     pthread_mutex_unlock(&g_lw_tcp_send_lock);
     return rc;
 }
@@ -458,14 +460,14 @@ int dm_lanywhere_send_ldn(uint8_t ldn_msg, const void *data, size_t len, uint32_
 }
 static int lw_send_data(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, const void *buf, size_t len) {
     pthread_mutex_lock(&g_lw_lock);
-    uint32_t token = g_lw_token; int udp = g_relay_sock;
+    uint32_t token = g_lw_token; int udp = g_relay_sock >= 0 ? dup(g_relay_sock) : -1;
     pthread_mutex_unlock(&g_lw_lock);
-    if (udp < 0 || !token || !lw_ready()) return -1;
+    if (udp < 0 || !token || !lw_ready()) { if (udp >= 0) close(udp); return -1; }
     if (len > LW_MAX_PAYLOAD) {
         static _Atomic int logn;
         if (atomic_fetch_add(&logn, 1) < 8)
             fprintf(stderr, "lanywhere: guest UDP %zu bytes exceeds protocol max %d, dropped\n", len, LW_MAX_PAYLOAD);
-        return -1;
+        close(udp); return -1;
     }
     uint8_t pkt[17 + LW_MAX_PAYLOAD];
     lw_put32(pkt, 0x594e414cu); pkt[4] = 0x02;
@@ -473,15 +475,16 @@ static int lw_send_data(uint32_t dst_n, uint16_t dst_port, uint16_t src_port, co
     lw_put16(pkt + 13, src_port); lw_put16(pkt + 15, dst_port);
     if (len) memcpy(pkt + 17, buf, len);
     ssize_t sent = send(udp, pkt, 17 + len, MSG_DONTWAIT);
+    close(udp);
     return sent == (ssize_t)(17 + len) ? 0 : -1;
 }
 static void lw_udp_send_simple(uint8_t type) {   // REGISTER / KEEPALIVE
     pthread_mutex_lock(&g_lw_lock);
-    uint32_t token = g_lw_token; int udp = g_relay_sock;
+    uint32_t token = g_lw_token; int udp = g_relay_sock >= 0 ? dup(g_relay_sock) : -1;
     pthread_mutex_unlock(&g_lw_lock);
-    if (udp < 0 || !token) return;
+    if (udp < 0 || !token) { if (udp >= 0) close(udp); return; }
     uint8_t pkt[9]; lw_put32(pkt, 0x594e414cu); pkt[4] = type; lw_put32(pkt + 5, token);
-    (void)send(udp, pkt, sizeof pkt, MSG_DONTWAIT);
+    (void)send(udp, pkt, sizeof pkt, MSG_DONTWAIT); close(udp);
 }
 // Deliver an inbound LDN control message to hle_ldn.c by re-encoding it as an ldn_mitm LAN frame
 // (12-byte header: u32 magic, u8 type, u8 comp=0, u16 len, u16 dlen=0, u16 0; host/LE fields as ldn_encode).
@@ -499,6 +502,9 @@ static void lw_deliver_ldn(uint32_t src_n, uint8_t ldn_msg, const uint8_t *data,
 }
 static void lw_on_room(const uint8_t *b, size_t n) {
     if (n < 24) return;
+    if (b[6] >= LW_MAX_MEMBERS || !lw_get32(b + 11)) return;
+    for (int i = 0; i < 6; i++) if (!((b[i] >= 'A' && b[i] <= 'Z') || (b[i] >= '2' && b[i] <= '9'))) return;
+    if ((lw_get32(b + 7) >> 16) != 0x0a0d) return;   // vip must be 10.13.x.x
     char code[7]; memcpy(code, b, 6); code[6] = 0;
     int index = b[6];
     uint32_t vip_n = htonl(lw_get32(b + 7)), token = lw_get32(b + 11);
@@ -514,9 +520,9 @@ static void lw_on_room(const uint8_t *b, size_t n) {
     }
     if (index < LW_MAX_MEMBERS) g_lw_member_vip[index] = vip_n;
     pthread_mutex_unlock(&g_lw_lock);
+    atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
     g_relay_vip_n = vip_n;
     g_relay_bcast_n = htonl(0x0a0dffffu);
-    atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
     lw_udp_send_simple(0x01);   // REGISTER now; supervisor repeats until REGISTERED
     char vip[INET_ADDRSTRLEN]; struct in_addr a = {.s_addr = vip_n};
     atomic_store_explicit(&g_lw_room_dead, 0, memory_order_release);
@@ -558,19 +564,14 @@ static void lw_on_tcp_frame(uint8_t type, const uint8_t *b, size_t n) {
     case 0x85: {   // ERROR {u8 code, text}
         int code = n ? b[0] : 0;
         fprintf(stderr, "lanywhere: server error %d %.*s\n", code, (int)(n > 1 ? n - 1 : 0), b + 1);
-        if (code == 1) {   // room does not exist: surface it, drop identity/peers, CREATE fresh code on reconnect
-            fprintf(stderr, "lanywhere: ERROR 1 room not found -- LDN gated off, creating a fresh room on reconnect (share the new code)\n");
+        {   // any ERROR ends this session: drop identity/peers, gate LDN off, reconnect fresh
             pthread_mutex_lock(&g_lw_lock);
-            g_lw_token = 0; g_lw_index = -1; g_lw_code[0] = 0;
+            g_lw_token = 0; g_lw_code[0] = 0; g_lw_index = -1;
             memset(g_lw_member_vip, 0, sizeof g_lw_member_vip);
             pthread_mutex_unlock(&g_lw_lock);
-            g_relay_vip_n = 0;
             atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
+            g_relay_vip_n = 0;
             atomic_store_explicit(&g_lw_room_dead, 1, memory_order_release);
-        }
-        if (code == 5) {   // RESUME seat gone: next reconnect is a fresh JOIN/CREATE (new vip possible)
-            pthread_mutex_lock(&g_lw_lock); g_lw_token=0; g_lw_code[0]=0; pthread_mutex_unlock(&g_lw_lock);
-            atomic_store_explicit(&g_lw_room_dead, 1, memory_order_release);   // expired launcher seat -> fresh CREATE
         }
         break;
     }
@@ -590,6 +591,9 @@ static void lw_on_udp(const uint8_t *pkt, size_t n) {
     uint32_t src_n = htonl(lw_get32(pkt + 5));
     uint16_t src_port = lw_get16(pkt + 9), dst_port = lw_get16(pkt + 11);
     if (!relay_in_subnet(src_n) || src_n == g_relay_vip_n || !g_relay_vip_n) return;
+    { int member = 0; pthread_mutex_lock(&g_lw_lock);
+      for (int i = 0; i < LW_MAX_MEMBERS; i++) if (g_lw_member_vip[i] == src_n) member = 1;
+      pthread_mutex_unlock(&g_lw_lock); if (!member) return; }
     const uint8_t *payload = pkt + 13; size_t plen = n - 13;
     if (dst_port == 11452 || dst_port == 11453 || dst_port == 11454 || src_port == 11452) {
         dm_relay_ldn_fn fn = atomic_load_explicit(&g_relay_ldn_handler, memory_order_acquire);
@@ -621,15 +625,17 @@ static int lw_join_code(char out[7]) {   // 1 = DM_ROOM is a valid 6-char code t
     out[6] = 0;
     return 1;
 }
-static void lw_send_hello(void) {   // RESUME if we hold a seat, else JOIN DM_ROOM code, else CREATE
+static int lw_send_hello(void) {   // RESUME if we hold a seat, else JOIN DM_ROOM code, else CREATE
     char nick[32]; lw_nick(nick);
     const char *gid = getenv("DM_LANYWHERE_GAME_ID");
     uint64_t game = gid ? strtoull(gid, NULL, 0) : 0;
     pthread_mutex_lock(&g_lw_lock);
-    if (!g_lw_token && !g_lw_code[0]) {   // launcher pre-created room: seed seat for RESUME (60s grace)
+    static int seeded;
+    if (!seeded && !atomic_load_explicit(&g_lw_room_dead, memory_order_acquire) && !g_lw_token && !g_lw_code[0]) {   // launcher pre-created room: seed once
         const char *tok = getenv("DM_LANYWHERE_TOKEN"); char join[7];
         if (tok && *tok && lw_join_code(join)) {
-            g_lw_token = (uint32_t)strtoul(tok, NULL, 10); memcpy(g_lw_code, join, 7);
+            char *end = NULL; unsigned long v = strtoul(tok, &end, 10);
+            if (end && !*end && v >= 1 && v <= 0xfffffffful) { g_lw_token = (uint32_t)v; memcpy(g_lw_code, join, 7); seeded = 1; unsetenv("DM_LANYWHERE_TOKEN"); }
             fprintf(stderr, "lanywhere: launcher room %s, resuming host seat\n", join);
         }
     }
@@ -638,23 +644,22 @@ static void lw_send_hello(void) {   // RESUME if we hold a seat, else JOIN DM_RO
     if (token && code[0]) {
         uint8_t body[10]; lw_put32(body, token); memcpy(body + 4, code, 6);
         fprintf(stderr, "lanywhere: RESUME room %s\n", code);
-        (void)lw_tcp_send_frame(0x06, body, sizeof body);
-        return;
+        return lw_tcp_send_frame(0x06, body, sizeof body);
     }
     char join[7];
     if (atomic_load_explicit(&g_lw_room_dead, memory_order_acquire)) {
         fprintf(stderr, "lanywhere: state=recovering, CREATE fresh room after ERROR 1\n");
         uint8_t body[41]; lw_put64(body, game); memcpy(body + 8, nick, 32); body[40] = 1;
-        (void)lw_tcp_send_frame(0x01, body, sizeof body);
+        return lw_tcp_send_frame(0x01, body, sizeof body);
     } else if (lw_join_code(join)) {
         uint8_t body[47]; memcpy(body, join, 6); memcpy(body + 6, nick, 32);
         lw_put64(body + 38, game); body[46] = 1;   // features bit0: 10.13.0.0/16 network
         fprintf(stderr, "lanywhere: JOIN room %s as %.32s\n", join, nick);
-        (void)lw_tcp_send_frame(0x02, body, sizeof body);
+        return lw_tcp_send_frame(0x02, body, sizeof body);
     } else {
         uint8_t body[41]; lw_put64(body, game); memcpy(body + 8, nick, 32); body[40] = 1;
         fprintf(stderr, "lanywhere: CREATE room as %.32s (share the logged code)\n", nick);
-        (void)lw_tcp_send_frame(0x01, body, sizeof body);
+        return lw_tcp_send_frame(0x01, body, sizeof body);
     }
 }
 static int lw_connect_tcp(const struct sockaddr_in *server) {
@@ -717,12 +722,15 @@ static void *lw_supervisor_thread(void *unused) {
         g_lw_tcp = tcp; g_relay_sock = udp; g_relay_server = server;
         pthread_mutex_unlock(&g_lw_lock);
         atomic_store_explicit(&g_lw_registered, 0, memory_order_release);
-        lw_send_hello();
+        uint64_t hello_deadline = net_ms() + 10000; int got_room = 0;
+        if (lw_send_hello()) hello_deadline = net_ms();   // failed hello: reconnect at once
+        atomic_store_explicit(&g_lw_room_dead, 0, memory_order_release);   // hello already chose CREATE if it was set
         uint8_t buf[8192]; size_t have = 0;
         uint64_t last_ping = net_ms(), last_udp = 0;
         int alive = 1;
         while (alive) {
             if (atomic_load_explicit(&g_lw_room_dead, memory_order_acquire)) break;   // reconnect -> fresh CREATE
+            if (!got_room && net_ms() > hello_deadline) { fprintf(stderr, "lanywhere: no ROOM within 10s, reconnecting\n"); break; }
             struct pollfd pfds[2] = {{.fd = tcp, .events = POLLIN}, {.fd = udp, .events = POLLIN}};
             int r = poll(pfds, 2, 250);
             uint64_t now = net_ms();
@@ -752,7 +760,7 @@ static void *lw_supervisor_thread(void *unused) {
                         if (have - off < 2 + flen) break;
                         uint8_t ftype = buf[off + 2];
                         lw_on_tcp_frame(ftype, buf + off + 3, flen - 1);
-                        if (ftype == 0x81) { backoff_ms = 1000; resume_deadline = 0; }   // ROOM only: ERROR/PONG must not extend RESUME window
+                        if (ftype == 0x81) { got_room = 1; backoff_ms = 1000; resume_deadline = 0; }   // ROOM only: ERROR/PONG must not extend RESUME window
                         off += 2 + flen;
                     }
                     memmove(buf, buf + off, have - off); have -= off;
@@ -802,7 +810,7 @@ static int lw_start_internal(void) {
     g_lw_started = 1;
     pthread_mutex_unlock(&g_lw_lock);
     pthread_t th;
-    if (pthread_create(&th, NULL, lw_supervisor_thread, NULL)) return -1;
+    if (pthread_create(&th, NULL, lw_supervisor_thread, NULL)) { pthread_mutex_lock(&g_lw_lock); g_lw_started = 0; pthread_mutex_unlock(&g_lw_lock); return -1; }
     pthread_detach(th);
     return 0;
 }

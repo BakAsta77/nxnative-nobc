@@ -46,7 +46,7 @@ BOOL dm_sword_hud_enabled(void) {
     if (pressed) _buttons |= bit; else _buttons &= ~bit;
     [self push];
 }
-static int axis(float v) { return (int)lrintf(MAX(-1, MIN(1, v)) * 32767); }
+static int axis(float v) { if (!isfinite(v)) v = 0; return (int)lrintf(MAX(-1, MIN(1, v)) * 32767); }
 - (void)swordHUD:(UIView *)hud leftStickX:(float)x y:(float)y { _lx = axis(x); _ly = axis(y); [self push]; }
 - (void)swordHUD:(UIView *)hud rightStickX:(float)x y:(float)y { _rx = axis(x); _ry = axis(y); [self push]; }
 - (void)controlsHidden:(NSNotification *)note {
@@ -54,7 +54,8 @@ static int axis(float v) { return (int)lrintf(MAX(-1, MIN(1, v)) * 32767); }
     // release everything so nothing sticks, and hide with the classic controls.
     if ([note.userInfo[@"release"] boolValue] || [note.userInfo[@"hidden"] boolValue])
         [self.hud releaseAllInputs];
-    if ([note.userInfo[@"hidden"] boolValue]) [self.hud endEditing];
+    if ([note.userInfo[@"hidden"] boolValue]) [self.hud cancelEditing];
+    _buttons = 0; _lx = _ly = _rx = _ry = 0; [self push];
     self.hud.hidden = [note.userInfo[@"hidden"] boolValue];
 }
 - (void)editBegin:(NSNotification *)note {
@@ -80,6 +81,7 @@ DmSwordHUDView *dm_sword_hud_attach(UIView *parent, id<DmSwordHUDDelegate> deleg
     [parent addSubview:hud];
     if ([delegate isKindOfClass:DmSwordHUDDelegateImpl.class]) {
         DmSwordHUDDelegateImpl *impl = (DmSwordHUDDelegateImpl *)delegate;
+        [impl.hud removeFromSuperview];
         impl.hud = hud;
         [NSNotificationCenter.defaultCenter removeObserver:impl];
         [NSNotificationCenter.defaultCenter addObserver:impl selector:@selector(controlsHidden:)

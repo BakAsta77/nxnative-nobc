@@ -36,6 +36,7 @@ typedef NS_ENUM(NSInteger, DmSwordHUDButton) {
 @property (nonatomic, readonly) BOOL editing;
 - (void)beginEditing;   // drag/pinch controls; game gets no input meanwhile
 - (void)endEditing;     // save layout and leave edit mode
+- (void)cancelEditing;  // restore snapshot, leave edit mode
 - (void)resetLayout;    // built-in positions/sizes, saved layout cleared
 - (void)releaseAllInputs; // layout switch / background / controller connect
 @end

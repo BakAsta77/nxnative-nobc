@@ -34,7 +34,7 @@ struct Setting: Decodable, Identifiable {
     }
     func accepts(_ v: String) -> Bool {   // a saved choice the game still offers
         switch kind {
-        case "choice": return options?.contains { $0[0] == v } ?? false
+        case "choice": return options?.contains { $0.count >= 2 && $0[0] == v } ?? false
         case "range": return validRangeValue(v) != nil
         case "toggle": return v == onValue || v == offValue
         default: return true
@@ -48,7 +48,7 @@ struct SettingsFile: Decodable { let settings: [Setting] }
 // 60 on a screen below 120 Hz and in Low Power Mode, where the host holds 30 or 60 anyway, hle_nvn.c fps40_refused / high_cap_tick). The value in use stays listed, so a
 // choice made on another screen is not dropped. The Mac app's window keeps every option: its display can change under the window
 func offeredOptions(_ s: Setting, current: String?) -> [[String]] {
-    let options = s.options ?? []
+    let options = (s.options ?? []).filter { $0.count >= 2 }
     #if canImport(UIKit)
     guard s.env == "DM_FPS_TARGET", front_screen_max_fps() < 120 else { return options }
     return options.filter { ($0[0] != "120" && $0[0] != "40") || $0[0] == current }

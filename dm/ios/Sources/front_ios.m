@@ -257,8 +257,9 @@ static void launcher_done(void) { [g_root startGame]; }
         self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(CGRectGetMinY(s) + 22 * u - 10), 64, 20);
     }
 }
-- (void)showFPS:(BOOL)on {   // the frame-rate counter: DM_SHOW_FPS at Play, then the in-game menu
-    if (on && !self.fps) { self.fps = front_ios_fps_label(); [self.view addSubview:self.fps]; [self.view setNeedsLayout]; }   // above the pad, which hides while a controller is connected
+- (void)showFPS:(BOOL)on {
+    if (on && !self.fps) { self.fps = front_ios_fps_label(); [self.view addSubview:self.fps]; [self.view setNeedsLayout]; }
+    if (!on && self.fps) { [self.fps removeFromSuperview]; self.fps = nil; }   // kills its timer (willMoveToSuperview)
     self.fps.hidden = !on;
 }
 - (void)viewDidAppear:(BOOL)a {
@@ -308,8 +309,9 @@ void dm_rotation_set(const char *value) {
         for (UIWindow *w in ws.windows) for (UIViewController *vc = w.rootViewController; vc; vc = vc.presentedViewController) [vc setNeedsUpdateOfSupportedInterfaceOrientations];
         // UIKit turns a window whose orientation the new mask leaves out only when asked: a lock chosen while upright turns the screen at once
         if (m && !(m & (1u << ws.effectiveGeometry.interfaceOrientation)))
+            NSString *nowCopy = @(now);
             [ws requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:m] errorHandler:^(NSError *e) {
-                LOG("front end: rotation %s: the window did not turn (%s)", now, e.localizedDescription.UTF8String); }];
+                LOG("front end: rotation %s: the window did not turn (%s)", nowCopy.UTF8String, e.localizedDescription.UTF8String); }];
     }
 }
 
@@ -460,8 +462,10 @@ static UIView *front_ios_fps_label(void) {   // premium glass pill: navy gradien
     l.text = @"-- FPS";
     [pill addSubview:l];
     __block uint64_t n0 = mtl_present_count(); __block double t0 = CACurrentMediaTime();
+    __weak UIView *weakPill = pill;
     [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
-        (void)t; uint64_t n = mtl_present_count(); double now = CACurrentMediaTime();
+        if (!weakPill.superview) { [t invalidate]; return; }
+        uint64_t n = mtl_present_count(); double now = CACurrentMediaTime();
         if (now - t0 < 1.5) {   // a longer span is the time in the background: no reading
             double fps = (n - n0) / (now - t0);
             l.text = [NSString stringWithFormat:@"%.0f FPS", fps];
@@ -686,7 +690,8 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
         [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
         UIViewController *vc = nil;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
-        if (!vc) { dispatch_semaphore_signal(done); return; }
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }
         dm_gamepad_reset();
         [vc presentViewController:ac animated:YES completion:nil];
     });
@@ -882,18 +887,21 @@ static void quit_do(void) {   // g_quit_claimed already taken
 static void quit_finish(void) { if (!atomic_exchange(&g_quit_claimed, 1)) quit_do(); }
 void front_quit_game(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_quit_game(); }); return; }
-    if (atomic_load(&g_quit_claimed)) return;
+    static _Atomic int presenting; if (atomic_load(&g_quit_claimed) || atomic_exchange(&presenting, 1)) return;
     UIViewController *vc = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
-    if (!vc) { LOG("[RED] front end: no window for the quit confirmation"); return; }
+    if (!vc || vc.isBeingDismissed) { atomic_store(&presenting, 0); LOG("[RED] front end: no window for the quit confirmation"); return; }
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Quit Game?"
         message:@"Save in the game first — unsaved progress will be lost. The game will be asked to flush its save, then the app will close."
         preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; atomic_store(&presenting, 0); }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Quit" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         (void)action;
         LOG("front end: Quit Game confirmed");
+        dm_gamepad_reset();
+        __block UIBackgroundTaskIdentifier bg = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"QuitGame" expirationHandler:^{ [UIApplication.sharedApplication endBackgroundTask:bg]; bg = UIBackgroundTaskInvalid; }];
+        (void)bg;
         if (!dm_oe_request_exit(quit_finish)) quit_finish();   // no exit lock held: nothing for the game to flush
         else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             if (!atomic_exchange(&g_quit_claimed, 1)) { LOG("[RED] front end: quit: the game did not leave its exit section in 15 s, quitting anyway"); quit_do(); }

@@ -239,7 +239,8 @@ static bool boot_switches(NSString *doc, NSString *res) {
             if (required || !getenv(k.UTF8String)) {
                 setenv(k.UTF8String, v.UTF8String, required);
                 [from_file addObject:k];
-                fprintf(stderr, "boot: env %s=%s (%s)\n", k.UTF8String, v.UTF8String, required ? "variant/env.txt" : ef.lastPathComponent.UTF8String);
+                BOOL secret = [k containsString:@"TOKEN"] || [k containsString:@"KEY"] || [k containsString:@"SECRET"] || [k containsString:@"PASSWORD"];
+                fprintf(stderr, "boot: env %s=%s (%s)\n", k.UTF8String, secret ? "(redacted)" : v.UTF8String, required ? "variant/env.txt" : ef.lastPathComponent.UTF8String);
             }
         }
     }
@@ -415,7 +416,9 @@ void front_ios_boot(void) {   // Called by front_ios.m once the window and Metal
     refresh_document_mods();   // the launcher may have changed the selection since app launch
     void front_ios_audio_session(void); front_ios_audio_session();   // set a short I/O buffer before the game opens audio output (front_ios.m)
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);   // the Switch main thread stack is set by npdm; the host gives plenty
-    pthread_t t; pthread_create(&t, &a, boot_thread, NULL); pthread_detach(t);
+    pthread_t t;
+    if (pthread_create(&t, &a, boot_thread, NULL)) { once = 0; fprintf(stderr, "[RED] boot: could not start the game thread\n"); return; }
+    pthread_detach(t);
 }
 int front_ios_boot_ok(void) { return g_boot_ok; }
 

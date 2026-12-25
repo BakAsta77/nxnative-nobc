@@ -1245,7 +1245,8 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     _sel = -1; [self groupSave]; [self editSync];
 }
 
-- (void)postControlsHidden:(BOOL)release {   // the Sword HUD hides/releases with the classic controls (DmSwordHUDGlue.m)
+- (void)postControlsHidden:(BOOL)release {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ [self postControlsHidden:release]; }); return; }
     if (!_hudMode) return;
     [NSNotificationCenter.defaultCenter postNotificationName:@DM_TOUCH_CONTROLS_HIDDEN_NOTIFICATION object:self
         userInfo:@{@"hidden": @(_padOff || _tap), @"release": @(release)}];
@@ -1255,6 +1256,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     if (on) { _menu.hidden = NO; if (_menuMode == DmMenuModeOff) _menuMode = DmMenuModeDim; [self showMenu]; }
     _controls.hidden = _padOff || on;
     [self setNeedsLayout];
+    [self postControlsHidden:NO];   // saved Tap/controller state hides Sword HUD at start too
 }
 - (void)updateControlsVisibility {
     BOOL hidden = _padConnected || _kbHidden;
@@ -1736,7 +1738,9 @@ void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
 void dm_touch_hud_set(unsigned long long buttons, int lx, int ly, int rx, int ry) {
     pthread_mutex_lock(&g_mu);
-    g_hud_btn = buttons; g_hud_lx = lx; g_hud_ly = ly; g_hud_rx = rx; g_hud_ry = ry;
+    g_hud_btn = buttons;
+    g_hud_lx = MAX(-32767, MIN(32767, lx)); g_hud_ly = MAX(-32767, MIN(32767, ly));
+    g_hud_rx = MAX(-32767, MIN(32767, rx)); g_hud_ry = MAX(-32767, MIN(32767, ry));
     pthread_mutex_unlock(&g_mu);
     publish();
 }

@@ -130,6 +130,7 @@ private struct LauncherGIFBackground: UIViewRepresentable {
 
     func updateUIView(_ view: UIImageView, context: Context) {
         if animated {
+            if view.image !== Self.image { view.image = Self.image }
             if !view.isAnimating { view.startAnimating() }
         } else {
             view.stopAnimating()
@@ -304,7 +305,7 @@ private struct RoomCodeRow: View {
         UserDefaults.standard.set(mode == "join" ? "join" : "host", forKey: "launcher.DM_ROOM_MODE")
         let clean = code.uppercased().filter { $0.isLetter || $0.isNumber }
         UserDefaults.standard.set(clean, forKey: "launcher.DM_ROOM")
-        guard enabled else { return }
+        guard enabled else { unsetenv("DM_ROOM"); unsetenv("DM_LANYWHERE_TOKEN"); return }
         setenv("DM_NETWORK", "lanywhere", 1)
         unsetenv("DM_LANYWHERE_TOKEN")
         if mode == "join" && clean.count == 6 { setenv("DM_ROOM", clean, 1) }
@@ -320,7 +321,7 @@ private struct RoomCodeRow: View {
     static func freshHostRoom() -> (code: String, token: UInt32)? {
         let d = UserDefaults.standard
         guard let code = d.string(forKey: "launcher.DM_HOST_CODE"), code.count == 6 else { return nil }
-        let token = UInt32(d.integer(forKey: "launcher.DM_HOST_TOKEN"))
+        let token = UInt32(exactly: d.integer(forKey: "launcher.DM_HOST_TOKEN")) ?? 0
         let at = d.double(forKey: "launcher.DM_HOST_AT")
         guard token != 0, Date().timeIntervalSince1970 - at < 50 else { return nil }
         return (code, token)
@@ -338,8 +339,16 @@ private struct RoomCodeRow: View {
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             var addr = sockaddr_in(); addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian
             guard inet_pton(AF_INET, String(parts[0]), &addr.sin_addr) == 1 else { return }
+            _ = fcntl(fd, F_SETFL, O_NONBLOCK)
             let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-            guard ok == 0 else { return }
+            if ok != 0 {
+                guard errno == EINPROGRESS else { return }
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                guard poll(&pfd, 1, 5000) > 0 else { return }
+                var err: Int32 = 0; var elen = socklen_t(MemoryLayout<Int32>.size)
+                guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0, err == 0 else { return }
+            }
+            _ = fcntl(fd, F_SETFL, 0)
             // CREATE frame: u16le len | 0x01 | u64le game=0 | nick[32] | feat=1
             var frame: [UInt8] = [42, 0, 0x01] + [UInt8](repeating: 0, count: 8)
             var nick = [UInt8](repeating: 0, count: 32)
@@ -504,6 +513,7 @@ private struct RoomCodeRow: View {
     }
 }
 
+private var launcherPlayOverrides: (() -> Void)?
 private struct LauncherView: View {
     @ObservedObject var m: LauncherModel
     let play: () -> Void
@@ -518,6 +528,7 @@ private struct LauncherView: View {
     @State private var cloudNote = ""
     @State private var showingMods = false
     @State private var showingCheats = false
+    @State private var roomAlert: String? = nil
     @State private var hudChoice = SwordHUDRow.saved
     @State private var roomEnabled = RoomCodeRow.savedEnabled
     @State private var roomMode = RoomCodeRow.savedMode
@@ -566,6 +577,7 @@ private struct LauncherView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showingMods) { ModManagerView() }
         .sheet(isPresented: $showingCheats) { CheatManagerView() }
+        .alert("Online Room", isPresented: Binding(get: { roomAlert != nil }, set: { if !$0 { roomAlert = nil } })) { Button("OK", role: .cancel) {} } message: { Text(roomAlert ?? "") }
         // Native fileImporter above the landscape/portrait split: presents UIDocumentPickerViewController directly (not embedded as a child of a SwiftUI sheet host), avoids per-row Section modifiers (LNPANDY/NX2Apple#315), and keeps picker identity across orientation changes (seedds/nxnative#3278).
         .fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
             switch result {
@@ -1042,10 +1054,26 @@ private struct LauncherView: View {
 
     private func go(_ choice: String?) {
         asking = nil
-        SwordHUDRow.apply(choice: hudChoice, fixedByEnv: m.fixed.contains("DM_HUD"))
-        SwordCheats.apply()
-        RoomCodeRow.apply(enabled: roomEnabled, mode: roomMode, code: roomCode, fixedByEnv: m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK"))
-        AccountUsers.applyToEnv()
+        let roomFixed = m.fixed.contains("DM_ROOM") || m.fixed.contains("DM_NETWORK")
+        if roomEnabled && !roomFixed {
+            if roomMode == "join" && roomCode.uppercased().filter({ $0.isLetter || $0.isNumber }).count != 6 {
+                roomAlert = "Enter the host's 6-letter code, or turn Online Room off."; return
+            }
+            if roomMode == "host" && RoomCodeRow.freshHostRoom() == nil {
+                roomAlert = "Generate a new code and press Play within 60 seconds."; return
+            }
+        }
+        let hud = hudChoice, hudFixed = m.fixed.contains("DM_HUD")
+        let enabled = roomEnabled, mode = roomMode, code = roomCode
+        // model.apply() in dmShowLauncher setenvs DM_NETWORK (lan/off) after this;
+        // re-apply these overrides there so lanywhere/HUD/user choices win.
+        launcherPlayOverrides = {
+            SwordHUDRow.apply(choice: hud, fixedByEnv: hudFixed)
+            SwordCheats.apply()
+            RoomCodeRow.apply(enabled: enabled, mode: mode, code: code, fixedByEnv: roomFixed)
+            AccountUsers.applyToEnv()
+        }
+        launcherPlayOverrides?()
         if let choice { setenv("DM_SAVE_SYNC_CHOICE", choice, 1); fputs("launcher: DM_SAVE_SYNC_CHOICE=\(choice)\n", stderr) }
         play()
     }
@@ -1061,12 +1089,13 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else { fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr); return false }
     let model = LauncherModel(file.settings)
     gameMenuModel = model   // the in-game menu shows and saves the same choices (GameMenu.swift)
-    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); return false }
+    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); SwordHUDRow.apply(choice: SwordHUDRow.saved, fixedByEnv: model.fixed.contains("DM_HUD")); SwordCheats.apply(); RoomCodeRow.apply(enabled: RoomCodeRow.savedEnabled, mode: RoomCodeRow.savedMode, code: RoomCodeRow.savedCode, fixedByEnv: model.fixed.contains("DM_ROOM") || model.fixed.contains("DM_NETWORK")); AccountUsers.applyToEnv(); return false }
     let parent = Unmanaged<UIViewController>.fromOpaque(viewController).takeUnretainedValue()
     var host: UIViewController?
     let view = LauncherView(m: model) {
         guard let h = host else { return }
         model.apply()
+        launcherPlayOverrides?(); launcherPlayOverrides = nil
         LanPlay.finish()
         host = nil
         h.dismiss(animated: false) { done() }

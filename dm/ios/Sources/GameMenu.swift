@@ -101,7 +101,7 @@ private func cheatsMenu() -> UIMenu {
     rows.append(master)
     var onCount = 0
     var cheatRows: [UIMenuElement] = []
-    for i in 0..<Int(dm_cheats_ncheats()) {
+    for i in 0..<max(0, Int(dm_cheats_ncheats())) {
         let flags = dm_cheat_flags_at(Int32(i))
         if flags & (16 | 2 | 4) != 0 { continue }   // off half of a pair, section markers: no row of their own
         let name = String(cString: dm_cheat_name_at(Int32(i)))

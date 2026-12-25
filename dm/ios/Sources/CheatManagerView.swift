@@ -82,6 +82,18 @@ enum SwordCheats {
         }
     }
 
+    static var masterOn: Bool {
+        !FileManager.default.fileExists(atPath: folder.appendingPathComponent(".cheats-off-0100ABF008968000").path)
+    }
+    static func setMasterOn(_ on: Bool) {
+        let flag = folder.appendingPathComponent(".cheats-off-0100ABF008968000")
+        if on { try? FileManager.default.removeItem(at: flag) }
+        else {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: flag.path, contents: Data())
+        }
+    }
+
     static var anyOn: Bool {
         catalogue.contains { isOn($0) } || customCheats.contains { $0.enabled }
     }
@@ -301,7 +313,8 @@ enum SwordCheats {
         guard isSword else { return true }
         let fm = FileManager.default
         let file = folder.appendingPathComponent("\(buildID).txt")
-        if let existing = try? String(contentsOf: file, encoding: .utf8), !existing.contains(marker) {
+        if fm.fileExists(atPath: file.path),
+           (try? String(contentsOf: file, encoding: .utf8)).map({ !$0.contains(marker) }) ?? true {
             fputs("launcher: cheats: custom \(buildID).txt kept, toggles not written\n", stderr)
             return false
         }
@@ -402,6 +415,19 @@ struct CheatManagerView: View {
                     .listRowBackground(panel)
                 }
 
+                Section {
+                    Toggle(isOn: Binding(get: { _ = refresh; return SwordCheats.masterOn },
+                                         set: { SwordCheats.setMasterOn($0); reload() })) {
+                        HStack(spacing: 12) {
+                            rowIcon("sparkles")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Cheats On").fontWeight(.semibold)
+                                Text("Master switch, same as in-game menu.").font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .tint(accent).frame(minHeight: 44).listRowBackground(panel)
+                }
                 Section {
                     ForEach(SwordCheats.catalogue) { cheat in
                         Toggle(isOn: Binding(
@@ -539,7 +565,11 @@ struct CheatManagerView: View {
                     guard let url = urls.first else { return }
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
+                    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    if size > 2_000_000 {
+                        message = "That file is too large for a cheat file."
+                        messageIsError = true
+                    } else if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
                         importText(text, fileName: url.lastPathComponent)
                     } else {
                         message = "Could not read that file as text."

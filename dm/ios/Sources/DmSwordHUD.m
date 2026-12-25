@@ -142,7 +142,9 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     [ud setBool:self.floatingStick forKey:kFloatingKey];
 }
 - (void)resetLayout {
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:kLayoutKey];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud removeObjectForKey:kLayoutKey]; [ud removeObjectForKey:kSizeKey];
+    [ud removeObjectForKey:kOpacityKey]; [ud removeObjectForKey:kFloatingKey];
     self.hudScale = 1.0; self.hudOpacity = 1.0; self.floatingStick = NO;
     [self syncEditControls];
     [self loadLayout];
@@ -479,6 +481,9 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
         if (saved.count) [ud setObject:saved forKey:kLayoutKey];
         else [ud removeObjectForKey:kLayoutKey];
+        [ud setDouble:self.hudScale forKey:kSizeKey];
+        [ud setDouble:self.hudOpacity forKey:kOpacityKey];
+        [ud setBool:self.floatingStick forKey:kFloatingKey];
         [self loadLayout];
     }
     self.editing = NO; self.dragName = nil; self.dragTouch = nil; self.pinchName = nil; self.selectedName = nil;
@@ -531,8 +536,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         [self syncEditControls];
         [self setNeedsDisplay];
     } else {
-        [self saveLayout];
-        self.pinchName = nil;
+        self.pinchName = nil;   // Done saves; Cancel must be able to undo
         [self setNeedsDisplay];
     }
 }
@@ -542,7 +546,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 - (void)setButton:(DmSwordHUDButton)b pressed:(BOOL)p {
     if (p == [self.pressed containsObject:@(b)]) return;
     if (p) [self.pressed addObject:@(b)]; else [self.pressed removeObject:@(b)];
-    if (p) { [self.touchFeedback impactOccurredWithIntensity:0.6]; [self.touchFeedback prepare]; }
+    if (p && !(getenv("DM_TOUCH_HAPTICS") && !strcmp(getenv("DM_TOUCH_HAPTICS"), "0"))) { [self.touchFeedback impactOccurredWithIntensity:0.6]; [self.touchFeedback prepare]; }
     [self.delegate swordHUD:self button:b pressed:p];
     [self setNeedsDisplay];
 }
@@ -579,8 +583,8 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
         CGRect joy = [self rectForName:kStick in:safe];
         if (!self.stickTouch && self.floatingStick && p.x < self.bounds.size.width * 0.45) {
             self.stickHome = [self.pos[kStick] copy];
-            self.pos[kStick][0] = @((p.x - safe.origin.x) / safe.size.width);
-            self.pos[kStick][1] = @((p.y - safe.origin.y) / safe.size.height);
+            self.pos[kStick][0] = @(MIN(MAX((p.x - safe.origin.x) / safe.size.width, 0), 1));
+            self.pos[kStick][1] = @(MIN(MAX((p.y - safe.origin.y) / safe.size.height, 0), 1));
             self.stickTouch = t; [self.touchFeedback impactOccurredWithIntensity:0.4]; [self.touchFeedback prepare]; [self updateStick:t];
         } else if (!self.stickTouch &&
             hypot(p.x - CGRectGetMidX(joy), p.y - CGRectGetMidY(joy)) <= joy.size.width / 2 + 36) {
@@ -659,7 +663,6 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     for (UITouch *t in touches) {
         if (t == self.dragTouch) {
             self.dragTouch = nil; self.dragName = nil;
-            [self saveLayout];
             [self setNeedsDisplay];
         }
         NSNumber *b = self.touchButton[@((uintptr_t)t)];
@@ -688,6 +691,7 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
     [self.pressed removeAllObjects];
     [self.touchButton removeAllObjects];
     self.stickTouch = nil; self.cameraTouch = nil; self.knobOffset = CGPointZero;
+    if (self.stickHome) { self.pos[kStick] = [self.stickHome mutableCopy]; self.stickHome = nil; }
     [self.delegate swordHUD:self leftStickX:0 y:0];
     [self.delegate swordHUD:self rightStickX:0 y:0];
     [self setNeedsDisplay];
@@ -695,8 +699,9 @@ static const NSUInteger kDefCount = sizeof(kDefs) / sizeof(kDefs[0]);
 
 - (BOOL)view:(UIView *)v containsControlAt:(CGPoint)point {
     // point is in v's superview coordinates.
+    if (v.hidden || v.alpha < 0.01 || !v.userInteractionEnabled) return NO;
     if (!CGRectContainsPoint(v.frame, point)) return NO;
-    if ([v isKindOfClass:UIControl.class]) return YES;
+    if ([v isKindOfClass:UIControl.class]) return ((UIControl *)v).enabled;
     CGPoint inner = [v convertPoint:point fromView:v.superview];
     for (UIView *sub in v.subviews)
         if ([self view:sub containsControlAt:inner]) return YES;

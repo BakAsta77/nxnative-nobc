@@ -564,6 +564,7 @@ enum PrewarmManifestUpdate {
                                     if !consumeLine(cbuf, pos, nl) { return false }
                                 } else {
                                     lineBuf.append(contentsOf: cbuf[pos..<nl])
+                                    if lineBuf.count > 4096 { return false }
                                     let valid = lineBuf.withUnsafeBufferPointer { consumeLine($0, 0, $0.count) }
                                     lineBuf.removeAll(keepingCapacity: true)
                                     if !valid { return false }
@@ -571,6 +572,7 @@ enum PrewarmManifestUpdate {
                                 pos = nl + 1
                             } else {
                                 lineBuf.append(contentsOf: cbuf[pos..<have])
+                                if lineBuf.count > 4096 { return false }
                                 pos = have
                             }
                         }
