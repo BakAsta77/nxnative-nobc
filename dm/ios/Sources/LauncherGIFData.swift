@@ -1,4 +1,5 @@
-// Animated launcher background (Greninja vs Charizard GIF supplied by Banana,
+// Animated launcher background: Camp GIF supplied by Banana
+// (960x540; earlier header mislabelled it Greninja vs Charizard,
 // 2026-12-24), embedded as base64 because the GitHub connector push path is
 // UTF-8 only and cannot carry a binary .gif. Optimized from the supplied
 // 960x540 original to 720x405 / 160 colours (6.5 MB -> 1.4 MB); all 60
